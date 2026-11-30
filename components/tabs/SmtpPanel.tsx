@@ -111,6 +111,52 @@ function PasswordField({
 const verifyClass =
   "!bg-white !text-[#14532d] !shadow-none !ring-[0.5px] !ring-[#14532d] hover:!bg-[#eef6f1] disabled:opacity-40";
 
+const BLANK_IDENTITY = { recruiterName: "", companyName: "", pmName: "" };
+
+function storedName(value: string | undefined): string {
+  return (value ?? "").trim();
+}
+
+function ProfileFields({
+  id,
+  recruiterName,
+  companyName,
+  pmName,
+  onRecruiterName,
+  onCompanyName,
+  onPmName,
+}: {
+  id: string;
+  recruiterName: string;
+  companyName: string;
+  pmName: string;
+  onRecruiterName: (value: string) => void;
+  onCompanyName: (value: string) => void;
+  onPmName: (value: string) => void;
+}) {
+  return (
+    <>
+      <Field label="Recruiter name" htmlFor={`${id}-recruiter`}>
+        <TextInput
+          id={`${id}-recruiter`}
+          value={recruiterName}
+          onChange={(event) => onRecruiterName(event.target.value)}
+        />
+      </Field>
+      <Field label="Company name" htmlFor={`${id}-company`}>
+        <TextInput
+          id={`${id}-company`}
+          value={companyName}
+          onChange={(event) => onCompanyName(event.target.value)}
+        />
+      </Field>
+      <Field label="Project manager name" htmlFor={`${id}-pm`}>
+        <TextInput id={`${id}-pm`} value={pmName} onChange={(event) => onPmName(event.target.value)} />
+      </Field>
+    </>
+  );
+}
+
 function VerifiedIcon() {
   return (
     <svg viewBox="0 0 64 72" className="h-11 w-10 shrink-0" role="img" aria-label="Verified">
@@ -282,7 +328,15 @@ function GmailAccounts({
     if (accounts.some((item) => item.address.toLowerCase() === address.toLowerCase())) {
       return "That Gmail address is already saved.";
     }
-    const saved = { id: account.id, address, appPassword, verified: account.verified };
+    const saved = {
+      id: account.id,
+      address,
+      appPassword,
+      verified: account.verified,
+      recruiterName: storedName(account.recruiterName),
+      companyName: storedName(account.companyName),
+      pmName: storedName(account.pmName),
+    };
     persist([saved, ...accounts], saved.id);
     setDraft(null);
     return null;
@@ -300,11 +354,27 @@ function GmailAccounts({
       return "That Gmail address is already saved.";
     }
     const verified = account.verified;
-    if (current?.address === address && current.appPassword === appPassword && current.verified === verified) {
+    const next = {
+      id: account.id,
+      address,
+      appPassword,
+      verified,
+      recruiterName: storedName(account.recruiterName),
+      companyName: storedName(account.companyName),
+      pmName: storedName(account.pmName),
+    };
+    if (
+      current?.address === next.address &&
+      current.appPassword === next.appPassword &&
+      current.verified === next.verified &&
+      current.recruiterName === next.recruiterName &&
+      current.companyName === next.companyName &&
+      current.pmName === next.pmName
+    ) {
       return null;
     }
     persist(
-      accounts.map((item) => (item.id === account.id ? { id: account.id, address, appPassword, verified } : item)),
+      accounts.map((item) => (item.id === account.id ? next : item)),
       account.id,
     );
     return null;
@@ -316,7 +386,9 @@ function GmailAccounts({
         <Button
           variant="primary"
           onClick={() => {
-            if (!draft) setDraft({ id: createGmailAccountId(), address: "", appPassword: "", verified: false });
+            if (!draft) {
+              setDraft({ id: createGmailAccountId(), address: "", appPassword: "", verified: false, ...BLANK_IDENTITY });
+            }
           }}
         >
           + Add Gmail
@@ -371,6 +443,9 @@ function GmailCard({
 }) {
   const [address, setAddress] = useState(account.address);
   const [appPassword, setAppPassword] = useState(account.appPassword);
+  const [recruiterName, setRecruiterName] = useState(storedName(account.recruiterName));
+  const [companyName, setCompanyName] = useState(storedName(account.companyName));
+  const [pmName, setPmName] = useState(storedName(account.pmName));
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -379,13 +454,21 @@ function GmailCard({
   );
   const currentKey = gmailKey(address, appPassword);
   const verified = verifiedKey !== null && verifiedKey === currentKey;
+  const names = {
+    recruiterName: recruiterName.trim(),
+    companyName: companyName.trim(),
+    pmName: pmName.trim(),
+  };
   const dirty =
     address.trim() !== account.address.trim() ||
-    appPassword.replace(/\s+/g, "") !== account.appPassword.replace(/\s+/g, "");
+    appPassword.replace(/\s+/g, "") !== account.appPassword.replace(/\s+/g, "") ||
+    names.recruiterName !== storedName(account.recruiterName) ||
+    names.companyName !== storedName(account.companyName) ||
+    names.pmName !== storedName(account.pmName);
 
   function save() {
     if (!dirty) return;
-    const message = onCommit({ id: account.id, address, appPassword, verified });
+    const message = onCommit({ id: account.id, address, appPassword, verified, ...names });
     setError(message);
     setSaved(message === null);
     if (message === null) {
@@ -420,7 +503,13 @@ function GmailCard({
     setAddress(nextAddress);
     setAppPassword(nextPassword);
     setVerifiedKey(gmailKey(nextAddress, nextPassword));
-    const message = onCommit({ id: account.id, address: nextAddress, appPassword: nextPassword, verified: true });
+    const message = onCommit({
+      id: account.id,
+      address: nextAddress,
+      appPassword: nextPassword,
+      verified: true,
+      ...names,
+    });
     setError(message);
     setSaved(message === null);
   }
@@ -460,6 +549,24 @@ function GmailCard({
         placeholder="abcd efgh ijkl mnop"
         onChange={(value) => {
           setAppPassword(value);
+          setSaved(false);
+        }}
+      />
+      <ProfileFields
+        id={account.id}
+        recruiterName={recruiterName}
+        companyName={companyName}
+        pmName={pmName}
+        onRecruiterName={(value) => {
+          setRecruiterName(value);
+          setSaved(false);
+        }}
+        onCompanyName={(value) => {
+          setCompanyName(value);
+          setSaved(false);
+        }}
+        onPmName={(value) => {
+          setPmName(value);
           setSaved(false);
         }}
       />
@@ -520,6 +627,9 @@ function SmtpAccounts({
       password: account.password,
       secure: account.secure,
       verified: account.verified,
+      recruiterName: storedName(account.recruiterName),
+      companyName: storedName(account.companyName),
+      pmName: storedName(account.pmName),
     };
   }
 
@@ -549,7 +659,10 @@ function SmtpAccounts({
       current.user === next.user &&
       current.password === next.password &&
       current.secure === next.secure &&
-      current.verified === next.verified
+      current.verified === next.verified &&
+      current.recruiterName === next.recruiterName &&
+      current.companyName === next.companyName &&
+      current.pmName === next.pmName
     ) {
       return null;
     }
@@ -575,6 +688,7 @@ function SmtpAccounts({
                 password: "",
                 secure: false,
                 verified: false,
+                ...BLANK_IDENTITY,
               });
             }
           }}
@@ -620,22 +734,33 @@ function SmtpCard({
   const [user, setUser] = useState(account.user);
   const [password, setPassword] = useState(account.password);
   const [secure, setSecure] = useState(account.secure);
+  const [recruiterName, setRecruiterName] = useState(storedName(account.recruiterName));
+  const [companyName, setCompanyName] = useState(storedName(account.companyName));
+  const [pmName, setPmName] = useState(storedName(account.pmName));
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [checking, setChecking] = useState(false);
   const [verifiedKey, setVerifiedKey] = useState<string | null>(account.verified ? smtpKey(account) : null);
   const current = { host, port, user, password, secure };
   const verified = verifiedKey !== null && verifiedKey === smtpKey(current);
+  const names = {
+    recruiterName: recruiterName.trim(),
+    companyName: companyName.trim(),
+    pmName: pmName.trim(),
+  };
   const dirty =
     host.trim() !== account.host.trim() ||
     (port.trim() || "587") !== (account.port.trim() || "587") ||
     user.trim() !== account.user.trim() ||
     password !== account.password ||
-    secure !== account.secure;
+    secure !== account.secure ||
+    names.recruiterName !== storedName(account.recruiterName) ||
+    names.companyName !== storedName(account.companyName) ||
+    names.pmName !== storedName(account.pmName);
 
   function save() {
     if (!dirty) return;
-    const message = onCommit({ id: account.id, host, port, user, password, secure, verified });
+    const message = onCommit({ id: account.id, host, port, user, password, secure, verified, ...names });
     setError(message);
     setSaved(message === null);
     if (message === null) {
@@ -676,7 +801,7 @@ function SmtpCard({
     setPort(next.port);
     setUser(next.user);
     setVerifiedKey(smtpKey(next));
-    const message = onCommit({ id: account.id, ...next, verified: true });
+    const message = onCommit({ id: account.id, ...next, verified: true, ...names });
     setError(message);
     setSaved(message === null);
   }
@@ -751,6 +876,24 @@ function SmtpCard({
         value={password}
         onChange={(value) => {
           setPassword(value);
+          setSaved(false);
+        }}
+      />
+      <ProfileFields
+        id={account.id}
+        recruiterName={recruiterName}
+        companyName={companyName}
+        pmName={pmName}
+        onRecruiterName={(value) => {
+          setRecruiterName(value);
+          setSaved(false);
+        }}
+        onCompanyName={(value) => {
+          setCompanyName(value);
+          setSaved(false);
+        }}
+        onPmName={(value) => {
+          setPmName(value);
           setSaved(false);
         }}
       />

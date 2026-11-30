@@ -10,6 +10,8 @@ import {
   getTemplatesSnapshot,
   subscribeTemplates,
 } from "@/lib/templates-storage";
+import { whenPersisted } from "@/lib/client-sync";
+import { batchesOf, SEND_BATCH_LIMIT } from "@/lib/send-batch";
 import {
   createCandidateId,
   createHireId,
@@ -391,6 +393,60 @@ function sendAllLabel(count: number): string {
   return `Send all (${count})`;
 }
 
+function DeleteListedButton({ count, onDelete }: { count: number; onDelete: () => void }) {
+  const [open, setOpen] = useState(false);
+  const noun = count === 1 ? "candidate" : "candidates";
+  return (
+    <>
+      <Button
+        variant="danger"
+        className="disabled:opacity-40"
+        disabled={count === 0}
+        onClick={() => setOpen(true)}
+      >
+        {`Delete all (${count})`}
+      </Button>
+      {open && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-[#08162b]/50 p-3 sm:items-center sm:p-6"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-listed-title"
+            className="ax-pop w-full max-w-md rounded-2xl bg-white p-5 shadow-[0_24px_60px_rgba(8,22,43,0.28)]"
+          >
+            <h3 id="delete-listed-title" className="text-lg font-semibold text-ax-navy">
+              {`Delete ${count} ${noun}?`}
+            </h3>
+            <p className="mt-2 text-sm text-ax-muted">
+              This removes the candidates currently listed in this step.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setOpen(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  setOpen(false);
+                  onDelete();
+                }}
+              >
+                Delete
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function candidateQuery(email: string, query: string): boolean {
   const needle = query.trim().toLowerCase();
   return needle.length === 0 || email.toLowerCase().includes(needle);
@@ -691,6 +747,7 @@ type SenderDetails = {
   smtpUser: string;
   smtpPassword: string;
   smtpSecure: boolean;
+  pmName: string;
 };
 
 type MailedPerson = {
@@ -725,6 +782,7 @@ function senderFromState(state: SendingState): SenderDetails {
     smtpUser: smtp?.user ?? "",
     smtpPassword: smtp?.password ?? "",
     smtpSecure: Boolean(smtp?.secure),
+    pmName: "",
   };
 }
 
@@ -748,7 +806,13 @@ function savedSender(details: SenderDetails) {
   };
 }
 
-type SendProgress = (done: number, total: number) => void;
+type SendProgressUpdate = {
+  done: number;
+  total: number;
+  email: string;
+};
+
+type SendProgress = (update: SendProgressUpdate) => void;
 
 async function readSendResponse(response: Response, onProgress?: SendProgress) {
   const contentType = response.headers.get("content-type") ?? "";
@@ -774,10 +838,17 @@ async function readSendResponse(response: Response, onProgress?: SendProgress) {
         done?: number;
         total?: number;
         error?: string;
+        email?: string;
         sentIds?: string[];
         failed?: { id: string; error: string }[];
       };
-      if (event.type === "progress") onProgress?.(event.done ?? 0, event.total ?? 0);
+      if (event.type === "progress") {
+        onProgress?.({
+          done: event.done ?? 0,
+          total: event.total ?? 0,
+          email: event.email ?? "",
+        });
+      }
       else if (event.type === "error") throw new Error(event.error || "Could not send email.");
       else if (event.type === "done") result = { sentIds: event.sentIds ?? [], failed: event.failed ?? [] };
     }
@@ -786,17 +857,11 @@ async function readSendResponse(response: Response, onProgress?: SendProgress) {
   return result;
 }
 
-async function commitPeople<T extends MailedPerson>(
-  before: T[],
-  stamped: T[],
+async function postMessages(
   details: SenderDetails,
+  messages: { id: string; to: string; subject: string; text: string }[],
   onProgress?: SendProgress,
-): Promise<{ people: T[]; notice: string }> {
-  const already = new Set(before.filter((person) => person.sentAt).map((person) => person.id));
-  const attempted = stamped.filter(
-    (person) => person.sentAt && !already.has(person.id) && person.sentSubject && person.sentBody,
-  );
-  const countLabel = (count: number) => `${count} address${count === 1 ? "" : "es"}`;
+) {
   const response = await fetch("/api/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -810,30 +875,87 @@ async function commitPeople<T extends MailedPerson>(
       smtpUser: details.smtpUser,
       smtpPassword: details.smtpPassword,
       smtpSecure: details.smtpSecure,
-      messages: attempted.map((person) => ({
-        id: person.id,
-        to: person.email,
-        subject: person.sentSubject,
-        text: person.sentBody,
-      })),
+      messages,
     }),
   });
-  const payload = await readSendResponse(response, onProgress);
+  return readSendResponse(response, onProgress);
+}
 
-  const sentIds = new Set(payload.sentIds ?? []);
-  const attemptedIds = new Set(attempted.map((person) => person.id));
-  const people = stamped.map((person) =>
-    attemptedIds.has(person.id) && !sentIds.has(person.id)
-      ? { ...person, ...BLANK_MAIL, declined: person.declined ?? false, declineNote: person.declineNote ?? "" }
-      : person,
+async function commitPeople<T extends MailedPerson>(
+  before: T[],
+  stamped: T[],
+  details: SenderDetails,
+  onProgress?: SendProgress,
+  onCheckpoint?: (people: T[]) => void,
+): Promise<{ people: T[]; notice: string }> {
+  const already = new Set(before.filter((person) => person.sentAt).map((person) => person.id));
+  const attempted = stamped.filter(
+    (person) => person.sentAt && !already.has(person.id) && person.sentSubject && person.sentBody,
   );
-  const failed = payload.failed ?? [];
+  const countLabel = (count: number) => `${count} address${count === 1 ? "" : "es"}`;
   const via = details.delivery === "gmail" ? "Gmail" : "SMTP";
-  if (failed.length === 0) return { people, notice: `Sent ${countLabel(sentIds.size)} through ${via}.` };
-  return {
-    people,
-    notice: `Sent ${sentIds.size} through ${via}. ${failed.length} failed: ${failed[0]?.error ?? "The server refused the message."}`,
+  const attemptedIds = new Set(attempted.map((person) => person.id));
+  const sentIds = new Set<string>();
+  const failed: { id: string; error: string }[] = [];
+  const peopleNow = () =>
+    stamped.map((person) =>
+      attemptedIds.has(person.id) && !sentIds.has(person.id)
+        ? { ...person, ...BLANK_MAIL, declined: person.declined ?? false, declineNote: person.declineNote ?? "" }
+        : person,
+    );
+  const finish = () => {
+    const people = peopleNow();
+    if (failed.length === 0) return { people, notice: `Sent ${countLabel(sentIds.size)} through ${via}.` };
+    return {
+      people,
+      notice: `Sent ${sentIds.size} through ${via}. ${failed.length} failed: ${failed[0]?.error ?? "The server refused the message."}`,
+    };
   };
+
+  if (attempted.length === 0) return finish();
+
+  onProgress?.({ done: 0, total: attempted.length, email: "" });
+  let finished = 0;
+  for (const batch of batchesOf(attempted, SEND_BATCH_LIMIT)) {
+    await whenPersisted();
+    try {
+      const payload = await postMessages(
+        details,
+        batch.map((person) => ({
+          id: person.id,
+          to: person.email,
+          subject: person.sentSubject ?? "",
+          text: person.sentBody ?? "",
+        })),
+        (update) =>
+          onProgress?.({
+            done: finished + update.done,
+            total: attempted.length,
+            email: update.email,
+          }),
+      );
+      for (const id of payload.sentIds) sentIds.add(id);
+      failed.push(...payload.failed);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not send email.";
+      if (sentIds.size === 0 && failed.length === 0) {
+        throw error instanceof Error ? error : new Error(message);
+      }
+      const start = attempted.findIndex((person) => person.id === batch[0]?.id);
+      for (const person of attempted.slice(Math.max(start, 0))) {
+        if (!sentIds.has(person.id) && !failed.some((item) => item.id === person.id)) {
+          failed.push({ id: person.id, error: message });
+        }
+      }
+      onCheckpoint?.(peopleNow());
+      onProgress?.({ done: attempted.length, total: attempted.length, email: "" });
+      return finish();
+    }
+    finished += batch.length;
+    onProgress?.({ done: finished, total: attempted.length, email: "" });
+    onCheckpoint?.(peopleNow());
+  }
+  return finish();
 }
 
 function useStepTemplates(step: TemplateStep): EmailTemplate[] {
@@ -978,7 +1100,9 @@ function RecruitingEmails() {
         senderEmail: details.senderEmail,
       },
     );
-    const { people, notice } = await commitPeople(current.prospects, stamped, details, report);
+    const { people, notice } = await commitPeople(current.prospects, stamped, details, report, (next) => {
+      saveSending({ ...current, ...savedSender(details), prospects: next });
+    });
     saveSending({ ...current, ...savedSender(details), prospects: people });
     setNotice(notice);
   }
@@ -1054,6 +1178,19 @@ function RecruitingEmails() {
           <Button variant="secondary" onClick={() => setAdding(true)}>
             Add emails
           </Button>
+          <DeleteListedButton
+            count={visibleProspects.length}
+            onDelete={() => {
+              const ids = new Set(visibleProspects.map((person) => person.id));
+              const current = getSendingSnapshot();
+              saveSending({
+                ...current,
+                prospects: current.prospects.filter((person) => !ids.has(person.id)),
+                applicants: current.applicants.filter((person) => !ids.has(person.sourceId)),
+              });
+              setSelectedId((currentId) => (currentId && ids.has(currentId) ? null : currentId));
+            }}
+          />
           <Button
             variant="primary"
             className="disabled:opacity-40"
@@ -1308,7 +1445,14 @@ function ApplicationLink() {
         applicationUrl: current.applicationUrl.trim(),
       },
     );
-    const { people, notice } = await commitPeople(current.applicants, stamped, details, report);
+    const { people, notice } = await commitPeople(current.applicants, stamped, details, report, (next) => {
+      saveSending({
+        ...current,
+        ...savedSender(details),
+        applicationUrl: current.applicationUrl.trim(),
+        applicants: next,
+      });
+    });
     saveSending({
       ...current,
       ...savedSender(details),
@@ -1527,6 +1671,18 @@ function ApplicationLink() {
           >
             Save link
           </Button>
+          <DeleteListedButton
+            count={visibleApplicants.length}
+            onDelete={() => {
+              const ids = new Set(visibleApplicants.map((person) => person.id));
+              const current = getSendingSnapshot();
+              saveSending({
+                ...current,
+                applicants: current.applicants.filter((person) => !ids.has(person.id)),
+              });
+              setSelectedId((currentId) => (currentId && ids.has(currentId) ? null : currentId));
+            }}
+          />
           <Button
             variant="primary"
             className="disabled:opacity-40"
@@ -1816,6 +1972,22 @@ function ScheduleCalls() {
             </>
           ) : null}
         </article>
+        <div className="flex flex-wrap gap-2">
+        <DeleteListedButton
+          count={visibleCandidates.length}
+          onDelete={() => {
+            const ids = new Set(visibleCandidates.map((person) => person.id));
+            const current = getSendingSnapshot();
+            saveSending({
+              ...current,
+              candidates: current.candidates.filter((person) => !ids.has(person.id)),
+              schedule: {
+                ...current.schedule,
+                candidateId: ids.has(current.schedule.candidateId) ? "" : current.schedule.candidateId,
+              },
+            });
+          }}
+        />
         <Button
           variant="primary"
           className="disabled:opacity-40"
@@ -1839,6 +2011,7 @@ function ScheduleCalls() {
         >
           {sendAllLabel(unsent)}
         </Button>
+        </div>
         {notice && <p className="text-sm text-ax-navy">{notice}</p>}
       </div>
       {askRecruiter && (
@@ -1863,7 +2036,9 @@ function ScheduleCalls() {
                 callLink: current.schedule.callLink.trim(),
               },
             );
-            const { people, notice } = await commitPeople(current.candidates, stamped, details, report);
+            const { people, notice } = await commitPeople(current.candidates, stamped, details, report, (next) => {
+              saveSending({ ...current, ...savedSender(details), candidates: next });
+            });
             saveSending({ ...current, ...savedSender(details), candidates: people });
             setNotice(notice);
             setAskRecruiter(false);
@@ -2103,14 +2278,30 @@ function ProjectManagerCalls() {
             </>
           ) : null}
         </article>
+        <div className="flex flex-wrap gap-2">
+        <DeleteListedButton
+          count={visibleHires.length}
+          onDelete={() => {
+            const ids = new Set(visibleHires.map((person) => person.id));
+            const current = getSendingSnapshot();
+            saveSending({
+              ...current,
+              hires: current.hires.filter((person) => !ids.has(person.id)),
+              pmCall: {
+                ...current.pmCall,
+                hireId: ids.has(current.pmCall.hireId) ? "" : current.pmCall.hireId,
+              },
+            });
+          }}
+        />
         <Button
           variant="primary"
           className="disabled:opacity-40"
           disabled={templates.length === 0 || unsent === 0}
           onClick={() => {
             const current = getSendingSnapshot();
-            if (!current.pmCall.pmName.trim() || !current.pmCall.pmEmail.includes("@")) {
-              setNotice("Enter the project manager’s name and email.");
+            if (!current.pmCall.pmEmail.includes("@")) {
+              setNotice("Enter the project manager’s email.");
               return;
             }
             if (!current.pmCall.callLink.trim().startsWith("http")) {
@@ -2130,6 +2321,7 @@ function ProjectManagerCalls() {
         >
           {sendAllLabel(unsent)}
         </Button>
+        </div>
         {notice && <p className="text-sm text-ax-navy">{notice}</p>}
       </div>
       {askRecruiter && (
@@ -2139,13 +2331,17 @@ function ProjectManagerCalls() {
           onCancel={() => setAskRecruiter(false)}
           onConfirm={async (details, report) => {
             const current = getSendingSnapshot();
+            const pmName = details.pmName.trim() || current.pmCall.pmName.trim();
+            if (!pmName) {
+              throw new Error("Add a project manager name on the Courier account, or enter one on this step.");
+            }
             const stamped = stampUnsent(
               current.hires,
               templatesForStep(4),
               {
                 recruiter_name: details.recruiterName,
                 company: details.companyName,
-                pm_name: current.pmCall.pmName.trim(),
+                pm_name: pmName,
                 pm_email: current.pmCall.pmEmail.trim(),
                 call_link: current.pmCall.callLink.trim(),
               },
@@ -2154,11 +2350,13 @@ function ProjectManagerCalls() {
                 companyName: details.companyName,
                 senderEmail: details.senderEmail,
                 callLink: current.pmCall.callLink.trim(),
-                pmName: current.pmCall.pmName.trim(),
+                pmName,
                 pmEmail: current.pmCall.pmEmail.trim(),
               },
             );
-            const { people, notice } = await commitPeople(current.hires, stamped, details, report);
+            const { people, notice } = await commitPeople(current.hires, stamped, details, report, (next) => {
+              saveSending({ ...current, ...savedSender(details), hires: next });
+            });
             saveSending({ ...current, ...savedSender(details), hires: people });
             setNotice(notice);
             setAskRecruiter(false);
@@ -2238,6 +2436,85 @@ function AccountChoices({
   );
 }
 
+function startingDelivery(initial: SenderDetails): SenderDetails["delivery"] {
+  const gmailReady = initial.gmailAccounts.some((account) => account.verified);
+  const smtpReady = initial.smtpAccounts.some((account) => account.verified);
+  if (initial.delivery === "smtp" && (smtpReady || !gmailReady)) return "smtp";
+  if (gmailReady || !smtpReady) return "gmail";
+  return "smtp";
+}
+
+function startingAccountId(accounts: { id: string; verified: boolean }[], preferred: string): string {
+  if (accounts.some((account) => account.verified && account.id === preferred)) return preferred;
+  return accounts.find((account) => account.verified)?.id ?? "";
+}
+
+function accountNames(account: { recruiterName?: string; companyName?: string; pmName?: string } | undefined) {
+  return {
+    recruiterName: account?.recruiterName?.trim() ?? "",
+    companyName: account?.companyName?.trim() ?? "",
+    pmName: account?.pmName?.trim() ?? "",
+  };
+}
+
+function SendProgressBar({
+  delivery,
+  account,
+  recruiterName,
+  companyName,
+  pmName,
+  done,
+  total,
+  email,
+}: {
+  delivery: SenderDetails["delivery"];
+  account: string;
+  recruiterName: string;
+  companyName: string;
+  pmName: string;
+  done: number;
+  total: number;
+  email: string;
+}) {
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const batches = Math.max(1, Math.ceil(Math.max(total, 1) / SEND_BATCH_LIMIT));
+  const batch =
+    total > 0 ? Math.min(batches, Math.floor((Math.max(done, 1) - 1) / SEND_BATCH_LIMIT) + 1) : 1;
+  const details = [recruiterName, companyName, pmName].filter(Boolean).join(" · ");
+  return createPortal(
+    <div
+      role="status"
+      aria-live="polite"
+      aria-valuemin={0}
+      aria-valuemax={total > 0 ? total : undefined}
+      aria-valuenow={total > 0 ? done : undefined}
+      className="fixed inset-x-0 top-0 z-[80] border-b border-[#12304d] bg-ax-navy text-white shadow-[0_12px_30px_rgba(8,22,43,0.28)]"
+    >
+      <div className="mx-auto flex max-w-5xl flex-col gap-2 px-4 py-3 sm:px-6">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold tracking-[0.08em] text-[#7eb6dc] uppercase">Sending</p>
+            <p className="truncate text-sm font-semibold">
+              {delivery === "gmail" ? "Gmail" : "SMTP"}
+              {account ? ` · ${account}` : ""}
+            </p>
+          </div>
+          <p className="shrink-0 text-sm font-semibold tabular-nums">{total > 0 ? `${done}/${total}` : "Starting"}</p>
+        </div>
+        <p className="truncate text-xs text-[#c5d4e2]">
+          {details || "Sender details"}
+          {email ? ` · ${email}` : ""}
+          {total > SEND_BATCH_LIMIT ? ` · Batch ${batch} of ${batches}` : ""}
+        </p>
+        <div className="h-1.5 overflow-hidden rounded-full bg-white/15" aria-hidden="true">
+          <div className="h-full bg-[#7eb6dc] transition-[width] duration-200" style={{ width: `${percent}%` }} />
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function RecruiterNameDialog({
   initial,
   onCancel,
@@ -2247,28 +2524,34 @@ function RecruiterNameDialog({
   onCancel: () => void;
   onConfirm: (details: SenderDetails, report: SendProgress) => Promise<void>;
 }) {
-  const [name, setName] = useState(initial.recruiterName);
-  const [company, setCompany] = useState(initial.companyName);
-  const [delivery, setDelivery] = useState<SenderDetails["delivery"]>(
-    initial.delivery === "smtp" ? "smtp" : "gmail",
-  );
-  const [gmailAccountId, setGmailAccountId] = useState(
-    initial.gmailAccounts.some((account) => account.id === initial.gmailAccountId)
-      ? initial.gmailAccountId
-      : (initial.gmailAccounts[0]?.id ?? ""),
-  );
-  const [smtpAccountId, setSmtpAccountId] = useState(
-    initial.smtpAccounts.some((account) => account.id === initial.smtpAccountId)
-      ? initial.smtpAccountId
-      : (initial.smtpAccounts[0]?.id ?? ""),
-  );
+  const verifiedGmail = initial.gmailAccounts.filter((account) => account.verified);
+  const verifiedSmtp = initial.smtpAccounts.filter((account) => account.verified);
+  const initialDelivery = startingDelivery(initial);
+  const initialGmailId = startingAccountId(initial.gmailAccounts, initial.gmailAccountId);
+  const initialSmtpId = startingAccountId(initial.smtpAccounts, initial.smtpAccountId);
+  const openedAccount =
+    initialDelivery === "smtp"
+      ? verifiedSmtp.find((account) => account.id === initialSmtpId)
+      : verifiedGmail.find((account) => account.id === initialGmailId);
+  const openedNames = accountNames(openedAccount);
+  const [name, setName] = useState(openedNames.recruiterName);
+  const [company, setCompany] = useState(openedNames.companyName);
+  const [delivery, setDelivery] = useState<SenderDetails["delivery"]>(initialDelivery);
+  const [gmailAccountId, setGmailAccountId] = useState(initialGmailId);
+  const [smtpAccountId, setSmtpAccountId] = useState(initialSmtpId);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [progress, setProgress] = useState<SendProgressUpdate | null>(null);
+
+  function fillFrom(account: { recruiterName?: string; companyName?: string } | undefined) {
+    const names = accountNames(account);
+    setName(names.recruiterName);
+    setCompany(names.companyName);
+  }
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-[#08162b]/50 p-3 sm:items-center sm:p-6"
+      className={`fixed inset-0 z-50 flex items-end justify-center bg-[#08162b]/50 p-3 sm:items-center sm:p-6 ${sending ? "pt-28" : ""}`}
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !sending) onCancel();
@@ -2291,16 +2574,17 @@ function RecruiterNameDialog({
             setError("Enter the company name.");
             return;
           }
-          const gmail = initial.gmailAccounts.find((account) => account.id === gmailAccountId);
-          const smtp = initial.smtpAccounts.find((account) => account.id === smtpAccountId);
+          const gmail = verifiedGmail.find((account) => account.id === gmailAccountId);
+          const smtp = verifiedSmtp.find((account) => account.id === smtpAccountId);
           if (delivery === "gmail" && !gmail) {
-            setError("Choose a Gmail account. Add one under Courier → Managing Gmail.");
+            setError("Verify a Gmail account under Courier → Managing Gmail.");
             return;
           }
           if (delivery === "smtp" && !smtp) {
-            setError("Choose an SMTP account. Add one under Courier → Managing SMTP.");
+            setError("Verify an SMTP account under Courier → Managing SMTP.");
             return;
           }
+          const selected = delivery === "gmail" ? gmail : smtp;
           const details: SenderDetails = {
             recruiterName,
             companyName,
@@ -2317,12 +2601,13 @@ function RecruiterNameDialog({
             smtpUser: smtp?.user ?? "",
             smtpPassword: smtp?.password ?? "",
             smtpSecure: Boolean(smtp?.secure),
+            pmName: accountNames(selected).pmName,
           };
           setSending(true);
-          setProgress(null);
+          setProgress({ done: 0, total: 0, email: "" });
           setError(null);
           try {
-            await onConfirm(details, (done, total) => setProgress({ done, total }));
+            await onConfirm(details, setProgress);
           } catch (caught) {
             setError(caught instanceof Error ? caught.message : "Could not send email.");
             setSending(false);
@@ -2333,7 +2618,8 @@ function RecruiterNameDialog({
           Sender details
         </h3>
         <p className="mt-1 text-sm text-ax-muted">
-          These are written into each email that has not been sent yet.
+          These are written into each email that has not been sent yet. Addresses go out 100 at a time through a
+          verified Gmail or SMTP account.
         </p>
         <div className="mt-4 space-y-3">
           <Field label="Recruiter name" htmlFor="recruiter-name-input">
@@ -2366,7 +2652,14 @@ function RecruiterNameDialog({
                     className={`min-h-11 rounded-md px-2 text-sm font-semibold ${
                       selected ? "bg-ax-navy text-white" : "text-ax-ink hover:bg-white"
                     }`}
-                    onClick={() => setDelivery(option.id)}
+                    onClick={() => {
+                      setDelivery(option.id);
+                      fillFrom(
+                        option.id === "gmail"
+                          ? verifiedGmail.find((account) => account.id === gmailAccountId)
+                          : verifiedSmtp.find((account) => account.id === smtpAccountId),
+                      );
+                    }}
                   >
                     {option.label}
                   </button>
@@ -2377,26 +2670,32 @@ function RecruiterNameDialog({
           {delivery === "gmail" ? (
             <AccountChoices
               label="Gmail account"
-              empty="Add a Gmail account under Courier → Managing Gmail."
+              empty="Verify a Gmail account under Courier → Managing Gmail."
               selectedId={gmailAccountId}
-              options={initial.gmailAccounts.map((account) => ({
+              options={verifiedGmail.map((account) => ({
                 id: account.id,
                 title: account.address,
-                detail: "Gmail",
+                detail: accountNames(account).companyName || "Verified",
               }))}
-              onSelect={setGmailAccountId}
+              onSelect={(id) => {
+                setGmailAccountId(id);
+                fillFrom(verifiedGmail.find((account) => account.id === id));
+              }}
             />
           ) : (
             <AccountChoices
               label="SMTP account"
-              empty="Add an SMTP account under Courier → Managing SMTP."
+              empty="Verify an SMTP account under Courier → Managing SMTP."
               selectedId={smtpAccountId}
-              options={initial.smtpAccounts.map((account) => ({
+              options={verifiedSmtp.map((account) => ({
                 id: account.id,
                 title: account.user,
-                detail: `${account.host}:${account.port}`,
+                detail: accountNames(account).companyName || `${account.host}:${account.port}`,
               }))}
-              onSelect={setSmtpAccountId}
+              onSelect={(id) => {
+                setSmtpAccountId(id);
+                fillFrom(verifiedSmtp.find((account) => account.id === id));
+              }}
             />
           )}
         </div>
@@ -2412,25 +2711,32 @@ function RecruiterNameDialog({
           <Button
             variant="primary"
             type="submit"
-            disabled={sending}
-            className="relative min-w-36 overflow-hidden"
-            aria-valuemin={sending ? 0 : undefined}
-            aria-valuemax={sending && progress ? progress.total : undefined}
-            aria-valuenow={sending && progress ? progress.done : undefined}
+            disabled={sending || (delivery === "gmail" ? verifiedGmail.length === 0 : verifiedSmtp.length === 0)}
           >
-            {sending && progress && progress.total > 0 && (
-              <span
-                aria-hidden="true"
-                className="absolute inset-y-0 left-0 bg-white/25"
-                style={{ width: `${Math.round((progress.done / progress.total) * 100)}%` }}
-              />
-            )}
-            <span className="relative">
-              {sending ? (progress && progress.total > 0 ? `Sending ${progress.done}/${progress.total}` : "Sending…") : "Send"}
-            </span>
+            {sending ? "Sending…" : "Send"}
           </Button>
         </div>
       </form>
+      {sending && progress && (
+        <SendProgressBar
+          delivery={delivery}
+          account={
+            delivery === "gmail"
+              ? (verifiedGmail.find((account) => account.id === gmailAccountId)?.address ?? "")
+              : (verifiedSmtp.find((account) => account.id === smtpAccountId)?.user ?? "")
+          }
+          recruiterName={name.trim()}
+          companyName={company.trim()}
+          pmName={
+            delivery === "gmail"
+              ? accountNames(verifiedGmail.find((account) => account.id === gmailAccountId)).pmName
+              : accountNames(verifiedSmtp.find((account) => account.id === smtpAccountId)).pmName
+          }
+          done={progress.done}
+          total={progress.total}
+          email={progress.email}
+        />
+      )}
     </div>
   );
 }

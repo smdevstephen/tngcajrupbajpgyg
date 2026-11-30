@@ -83,14 +83,20 @@ export type PmCallDraft = {
 
 export type DeliveryMethod = "gmail" | "smtp";
 
-export type GmailAccount = {
+export type AccountIdentity = {
+  recruiterName: string;
+  companyName: string;
+  pmName: string;
+};
+
+export type GmailAccount = AccountIdentity & {
   id: string;
   address: string;
   appPassword: string;
   verified: boolean;
 };
 
-export type SmtpAccount = {
+export type SmtpAccount = AccountIdentity & {
   id: string;
   host: string;
   port: string;
@@ -99,6 +105,19 @@ export type SmtpAccount = {
   secure: boolean;
   verified: boolean;
 };
+
+export function readAccountIdentity(row: {
+  recruiterName?: unknown;
+  companyName?: unknown;
+  pmName?: unknown;
+}): AccountIdentity {
+  const value = (item: unknown) => (typeof item === "string" ? item.trim() : "");
+  return {
+    recruiterName: value(row.recruiterName),
+    companyName: value(row.companyName),
+    pmName: value(row.pmName),
+  };
+}
 
 export type SendingState = {
   recruiterName: string;

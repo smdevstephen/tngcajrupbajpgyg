@@ -6,12 +6,13 @@ import {
   DEFAULT_RECRUITING_TEMPLATES,
   TEMPLATE_SET_VERSION,
 } from "@/data/default-recruiting-templates";
-import type {
-  DeliveryMethod,
-  GmailAccount,
-  SendingState,
-  SentDetails,
-  SmtpAccount,
+import {
+  readAccountIdentity,
+  type DeliveryMethod,
+  type GmailAccount,
+  type SendingState,
+  type SentDetails,
+  type SmtpAccount,
 } from "@/lib/sending-storage";
 import type { EmailTemplate, TemplateStep } from "@/lib/types/email-template";
 
@@ -352,13 +353,13 @@ function readGmailAccounts(settings: Record<string, SqlValue> | undefined): Gmai
     const address = typeof row.address === "string" ? row.address.trim() : "";
     const appPassword = typeof row.appPassword === "string" ? row.appPassword.replace(/\s+/g, "") : "";
     if (!id || !address.includes("@") || !appPassword) return [];
-    return [{ id, address, appPassword, verified: row.verified === true }];
+    return [{ id, address, appPassword, verified: row.verified === true, ...readAccountIdentity(row) }];
   });
   if (accounts.length > 0) return accounts;
   const address = text(settings?.gmail_address).trim();
   const appPassword = text(settings?.gmail_app_password).replace(/\s+/g, "");
   if (address.includes("@") && appPassword) {
-    return [{ id: "gmail-saved", address, appPassword, verified: false }];
+    return [{ id: "gmail-saved", address, appPassword, verified: false, ...readAccountIdentity({}) }];
   }
   return [];
 }
@@ -373,7 +374,7 @@ function readSmtpAccounts(settings: Record<string, SqlValue> | undefined): SmtpA
     const password = typeof row.password === "string" ? row.password : "";
     const port = typeof row.port === "string" && row.port.trim() ? row.port.trim() : "587";
     if (!id || !host || !user || !password) return [];
-    return [{ id, host, port, user, password, secure: row.secure === true, verified: row.verified === true }];
+    return [{ id, host, port, user, password, secure: row.secure === true, verified: row.verified === true, ...readAccountIdentity(row) }];
   });
   if (accounts.length > 0) return accounts;
   const host = text(settings?.smtp_host).trim();
@@ -389,6 +390,7 @@ function readSmtpAccounts(settings: Record<string, SqlValue> | undefined): SmtpA
         password,
         secure: settings?.smtp_secure === 1,
         verified: false,
+        ...readAccountIdentity({}),
       },
     ];
   }
@@ -488,7 +490,7 @@ function gmailAccountsFromState(state: SendingState): GmailAccount[] {
     const address = stringField(state.gmailAddress).trim();
     const appPassword = stringField(state.gmailAppPassword).replace(/\s+/g, "");
     if (!address.includes("@") || !appPassword) return [];
-    return [{ id: stringField(state.gmailAccountId) || "gmail-saved", address, appPassword, verified: false }];
+    return [{ id: stringField(state.gmailAccountId) || "gmail-saved", address, appPassword, verified: false, ...readAccountIdentity({}) }];
   }
   const seen = new Set<string>();
   const accounts: GmailAccount[] = [];
@@ -499,7 +501,7 @@ function gmailAccountsFromState(state: SendingState): GmailAccount[] {
     const appPassword = stringField(row.appPassword).replace(/\s+/g, "");
     if (!id || seen.has(id) || !address.includes("@") || !appPassword) continue;
     seen.add(id);
-    accounts.push({ id, address, appPassword, verified: row.verified === true });
+    accounts.push({ id, address, appPassword, verified: row.verified === true, ...readAccountIdentity(row) });
   }
   return accounts;
 }
@@ -519,6 +521,7 @@ function smtpAccountsFromState(state: SendingState): SmtpAccount[] {
         password,
         secure: Boolean(state.smtpSecure),
         verified: false,
+        ...readAccountIdentity({}),
       },
     ];
   }
@@ -540,6 +543,7 @@ function smtpAccountsFromState(state: SendingState): SmtpAccount[] {
       password,
       secure: Boolean(row.secure),
       verified: row.verified === true,
+      ...readAccountIdentity(row),
     });
   }
   return accounts;

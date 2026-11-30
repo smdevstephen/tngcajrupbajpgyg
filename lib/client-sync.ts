@@ -102,3 +102,7 @@ export function persist(partial: Partial<AppPayload>) {
     }
   });
 }
+
+export function whenPersisted(): Promise<void> {
+  return queue;
+}

@@ -1,4 +1,6 @@
 import nodemailer from "nodemailer";
+import type SMTPTransport from "nodemailer/lib/smtp-transport";
+import { normalizeAppPassword, SEND_BATCH_LIMIT } from "@/lib/send-batch";
 
 export type OutboundMessage = {
   id: string;
@@ -31,19 +33,27 @@ export type MailboxCheck = {
   smtpSecure?: boolean;
 };
 
-function mailboxTransport(input: MailboxCheck) {
-  if (input.delivery === "gmail") {
-    return nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 587,
-      secure: false,
-      auth: {
-        user: (input.gmailAddress ?? "").trim(),
-        pass: (input.gmailAppPassword ?? "").replace(/\s+/g, ""),
-      },
-    });
-  }
-  return nodemailer.createTransport({
+const APP_PASSWORD = /^[a-zA-Z0-9]{16}$/;
+
+function transportOptions(options: SMTPTransport.Options): SMTPTransport.Options {
+  return {
+    ...options,
+    connectionTimeout: 20_000,
+    greetingTimeout: 20_000,
+    socketTimeout: 60_000,
+  };
+}
+
+function gmailAttempts(address: string, password: string): SMTPTransport.Options[] {
+  const auth = { user: address, pass: password };
+  return [
+    transportOptions({ host: "smtp.gmail.com", port: 465, secure: true, auth }),
+    transportOptions({ host: "smtp.gmail.com", port: 587, secure: false, requireTLS: true, auth }),
+  ];
+}
+
+function smtpOptions(input: MailboxCheck): SMTPTransport.Options {
+  return transportOptions({
     host: (input.smtpHost ?? "").trim(),
     port: input.smtpPort || 587,
     secure: Boolean(input.smtpSecure),
@@ -51,15 +61,67 @@ function mailboxTransport(input: MailboxCheck) {
       user: (input.smtpUser ?? "").trim(),
       pass: input.smtpPassword ?? "",
     },
+    tls: { minVersion: "TLSv1.2" },
   });
 }
 
-export async function verifyMailbox(input: MailboxCheck): Promise<void> {
+function closeQuietly(transporter: nodemailer.Transporter) {
   try {
-    await mailboxTransport(input).verify();
+    transporter.close();
+  } catch {
+    // The socket may already be gone after a failed handshake.
+  }
+}
+
+function authRejected(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /535|534|InvalidSecondFactor|Username and Password not accepted|Application-specific password/i.test(
+    message,
+  );
+}
+
+function transientFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /ECONNECTION|ETIMEDOUT|ESOCKET|ECONNRESET|EPIPE|421|450|451|452/i.test(message);
+}
+
+async function openTransport(input: MailboxCheck): Promise<nodemailer.Transporter> {
+  if (input.delivery === "gmail") {
+    const user = (input.gmailAddress ?? "").trim();
+    const pass = normalizeAppPassword(input.gmailAppPassword ?? "");
+    if (!APP_PASSWORD.test(pass)) {
+      throw new Error(
+        "Gmail requires a 16-character app password. Create one in Google Account → Security → App passwords, then paste it here.",
+      );
+    }
+    let lastError: unknown;
+    for (const options of gmailAttempts(user, pass)) {
+      const transporter = nodemailer.createTransport(options);
+      try {
+        await transporter.verify();
+        return transporter;
+      } catch (error) {
+        lastError = error;
+        closeQuietly(transporter);
+        if (authRejected(error)) break;
+      }
+    }
+    throw new Error(errorText(lastError));
+  }
+
+  const transporter = nodemailer.createTransport(smtpOptions(input));
+  try {
+    await transporter.verify();
+    return transporter;
   } catch (error) {
+    closeQuietly(transporter);
     throw new Error(errorText(error));
   }
+}
+
+export async function verifyMailbox(input: MailboxCheck): Promise<void> {
+  const transporter = await openTransport(input);
+  closeQuietly(transporter);
 }
 
 function errorText(error: unknown): string {
@@ -71,12 +133,18 @@ function errorText(error: unknown): string {
   if (/535-5\.7\.8|Username and Password not accepted/i.test(flat)) {
     return "Gmail refused this app password. Create a new one in Google Account → Security → App passwords and paste all 16 characters.";
   }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ESOCKET|ECONNECTION|ECONNRESET/i.test(flat)) {
+    return "Could not reach the mail server. Check the host, port, and network, then verify the account again.";
+  }
+  if (/Too many login attempts|421|450|451|452/i.test(flat)) {
+    return "The mail server is rate-limiting this account. Wait a few minutes, then send the remaining addresses.";
+  }
   return flat.slice(0, 240);
 }
 
 export async function deliverMessages(
   input: DeliveryRequest,
-  onProgress?: (done: number, total: number) => void,
+  onProgress?: (done: number, total: number, email: string) => void,
 ): Promise<{
   sentIds: string[];
   failed: { id: string; error: string }[];
@@ -85,37 +153,46 @@ export async function deliverMessages(
     (message) => message.id && message.to.includes("@") && message.subject && message.text,
   );
   if (messages.length === 0) return { sentIds: [], failed: [] };
-  if (messages.length > 100) {
+  if (messages.length > SEND_BATCH_LIMIT) {
     throw new Error("Send 100 addresses or fewer at a time.");
   }
 
-  const transporter = mailboxTransport(input);
-
-  try {
-    await transporter.verify();
-  } catch (error) {
-    throw new Error(errorText(error));
-  }
-
+  let transporter = await openTransport(input);
   const from =
     input.delivery === "gmail" ? input.gmailAddress.trim() : input.from.trim() || input.smtpUser.trim();
   const sentIds: string[] = [];
   const failed: { id: string; error: string }[] = [];
   const total = messages.length;
-  onProgress?.(0, total);
-  for (const message of messages) {
-    try {
-      await transporter.sendMail({
+  onProgress?.(0, total, "");
+  try {
+    for (const message of messages) {
+      const mail = {
         from,
         to: message.to,
         subject: message.subject,
         text: message.text,
-      });
-      sentIds.push(message.id);
-    } catch (error) {
-      failed.push({ id: message.id, error: errorText(error) });
+      };
+      try {
+        await transporter.sendMail(mail);
+        sentIds.push(message.id);
+      } catch (error) {
+        if (!transientFailure(error)) {
+          failed.push({ id: message.id, error: errorText(error) });
+        } else {
+          closeQuietly(transporter);
+          try {
+            transporter = await openTransport(input);
+            await transporter.sendMail(mail);
+            sentIds.push(message.id);
+          } catch (retryError) {
+            failed.push({ id: message.id, error: errorText(retryError) });
+          }
+        }
+      }
+      onProgress?.(sentIds.length + failed.length, total, message.to);
     }
-    onProgress?.(sentIds.length + failed.length, total);
+  } finally {
+    closeQuietly(transporter);
   }
   return { sentIds, failed };
 }

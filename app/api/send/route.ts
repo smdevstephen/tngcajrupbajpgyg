@@ -1,5 +1,39 @@
 import { connection } from "next/server";
 import { deliverMessages, type DeliveryRequest } from "@/lib/mail-delivery";
+import { normalizeAppPassword } from "@/lib/send-batch";
+import { readState } from "@/lib/sqlite-store";
+import type { GmailAccount, SmtpAccount } from "@/lib/sending-storage";
+
+function gmailIsVerified(accounts: GmailAccount[], address: string, password: string): boolean {
+  const normalizedAddress = address.trim().toLowerCase();
+  const normalizedPassword = normalizeAppPassword(password);
+  return accounts.some(
+    (account) =>
+      account.verified &&
+      account.address.trim().toLowerCase() === normalizedAddress &&
+      normalizeAppPassword(account.appPassword) === normalizedPassword,
+  );
+}
+
+function smtpIsVerified(
+  accounts: SmtpAccount[],
+  input: { host: string; port: number; user: string; password: string; secure: boolean },
+): boolean {
+  const host = input.host.trim().toLowerCase();
+  const user = input.user.trim().toLowerCase();
+  const port = input.port || (input.secure ? 465 : 587);
+  return accounts.some((account) => {
+    const accountPort = Number(account.port) || (account.secure ? 465 : 587);
+    return (
+      account.verified &&
+      account.host.trim().toLowerCase() === host &&
+      account.user.trim().toLowerCase() === user &&
+      account.password === input.password &&
+      accountPort === port &&
+      Boolean(account.secure) === input.secure
+    );
+  });
+}
 
 export async function POST(request: Request) {
   await connection();
@@ -16,6 +50,25 @@ export async function POST(request: Request) {
   }
 
   const delivery = body.delivery;
+  const { sending } = readState();
+  if (delivery === "gmail") {
+    if (!gmailIsVerified(sending.gmailAccounts, body.gmailAddress ?? "", body.gmailAppPassword ?? "")) {
+      return Response.json(
+        { error: "Verify this Gmail account under Courier before sending." },
+        { status: 400 },
+      );
+    }
+  } else if (
+    !smtpIsVerified(sending.smtpAccounts, {
+      host: body.smtpHost ?? "",
+      port: Number(body.smtpPort) || (body.smtpSecure ? 465 : 587),
+      user: body.smtpUser ?? "",
+      password: body.smtpPassword ?? "",
+      secure: Boolean(body.smtpSecure),
+    })
+  ) {
+    return Response.json({ error: "Verify this SMTP account under Courier before sending." }, { status: 400 });
+  }
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
@@ -36,7 +89,7 @@ export async function POST(request: Request) {
             smtpSecure: Boolean(body.smtpSecure),
             messages: Array.isArray(body.messages) ? body.messages : [],
           },
-          (done, total) => write({ type: "progress", done, total }),
+          (done, total, email) => write({ type: "progress", done, total, email }),
         );
         write({ type: "done", sentIds: result.sentIds, failed: result.failed });
       } catch (error) {
