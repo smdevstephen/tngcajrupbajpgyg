@@ -409,6 +409,31 @@ export function exportDatabase(): Buffer {
   }
 }
 
+const BACKGROUND_SEND_KEY = "background_send";
+
+export function readBackgroundSend(): unknown {
+  const db = openDatabase();
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(BACKGROUND_SEND_KEY) as { value?: string } | undefined;
+  if (!row?.value) return null;
+  try {
+    return JSON.parse(row.value) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export function writeBackgroundSend(value: unknown): void {
+  const db = openDatabase();
+  if (value == null) {
+    db.prepare("DELETE FROM meta WHERE key = ?").run(BACKGROUND_SEND_KEY);
+    return;
+  }
+  db.prepare(
+    `INSERT INTO meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(BACKGROUND_SEND_KEY, JSON.stringify(value));
+}
+
 export function readState(): { templates: EmailTemplate[]; sending: SendingState } {
   const db = openDatabase();
   const settings = db.prepare("SELECT * FROM settings WHERE id = 1").get();

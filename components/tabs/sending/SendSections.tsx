@@ -1,17 +1,24 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { EmailTemplate, TemplateStep } from "@/lib/types/email-template";
 import { Button } from "@/components/ui/Button";
 import { Field, TextArea, TextInput } from "@/components/ui/Field";
 import {
+  getBackgroundSendServerSnapshot,
+  getBackgroundSendSnapshot,
+  startBackgroundSend,
+  subscribeBackgroundSend,
+  type BackgroundItemStatus,
+  type SendListKey,
+} from "@/lib/background-send";
+import { SEND_GAP_MAX_MS, SEND_GAP_MIN_MS } from "@/lib/send-interval";
+import {
   getTemplatesServerSnapshot,
   getTemplatesSnapshot,
   subscribeTemplates,
 } from "@/lib/templates-storage";
-import { whenPersisted } from "@/lib/client-sync";
-import { batchesOf, SEND_BATCH_LIMIT } from "@/lib/send-batch";
 import {
   createCandidateId,
   createHireId,
@@ -143,6 +150,29 @@ function stillToSend(person: { sentAt: string | null; declined?: boolean }) {
   return !person.sentAt && !person.declined;
 }
 
+const IN_FLIGHT = new Set<BackgroundItemStatus>(["queued", "waiting", "sending"]);
+
+function inFlightIds(list: SendListKey): Set<string> {
+  const items = getBackgroundSendSnapshot()?.items ?? [];
+  return new Set(items.filter((item) => item.list === list && IN_FLIGHT.has(item.status)).map((item) => item.id));
+}
+
+function pendingCount(
+  people: { id: string; sentAt: string | null; declined?: boolean }[],
+  list: SendListKey,
+) {
+  const inflight = inFlightIds(list);
+  return people.filter((person) => stillToSend(person) && !inflight.has(person.id)).length;
+}
+
+function usePendingCount(
+  people: { id: string; sentAt: string | null; declined?: boolean }[],
+  list: SendListKey,
+) {
+  useSyncExternalStore(subscribeBackgroundSend, getBackgroundSendSnapshot, getBackgroundSendServerSnapshot);
+  return pendingCount(people, list);
+}
+
 function DeclinedMark({ declined }: { declined: boolean }) {
   if (!declined) return null;
   return (
@@ -154,6 +184,12 @@ function DeclinedMark({ declined }: { declined: boolean }) {
 
 const nextStepClass =
   "!bg-white !text-[#14532d] !shadow-none !ring-[0.5px] !ring-[#14532d] hover:!bg-[#eef6f1] disabled:opacity-40";
+
+const previewPaneClass =
+  "lg:sticky lg:top-4 lg:z-10 lg:max-h-[calc(100dvh-2rem)] lg:self-start lg:overflow-auto";
+
+const previewPaneClassXl =
+  "xl:sticky xl:top-4 xl:z-10 xl:max-h-[calc(100dvh-2rem)] xl:self-start xl:overflow-auto";
 
 function DeclineButton({
   declined,
@@ -754,6 +790,7 @@ type MailedPerson = {
   id: string;
   email: string;
   sentAt: string | null;
+  templateId: string | null;
   sentSubject: string | null;
   sentBody: string | null;
   sentDetails: SentDetails | null;
@@ -806,156 +843,99 @@ function savedSender(details: SenderDetails) {
   };
 }
 
-type SendProgressUpdate = {
-  done: number;
-  total: number;
-  email: string;
-};
+const SEND_GAP_MIN_SECONDS = SEND_GAP_MIN_MS / 1000;
+const SEND_GAP_MAX_SECONDS = SEND_GAP_MAX_MS / 1000;
 
-type SendProgress = (update: SendProgressUpdate) => void;
-
-async function readSendResponse(response: Response, onProgress?: SendProgress) {
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.includes("ndjson")) {
-    const payload = (await response.json()) as { error?: string };
-    throw new Error(payload.error || "Could not send email.");
-  }
-  if (!response.body) throw new Error("Could not send email.");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let result: { sentIds: string[]; failed: { id: string; error: string }[] } | null = null;
-  while (true) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    buffer += decoder.decode(chunk.value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const event = JSON.parse(line) as {
-        type?: string;
-        done?: number;
-        total?: number;
-        error?: string;
-        email?: string;
-        sentIds?: string[];
-        failed?: { id: string; error: string }[];
-      };
-      if (event.type === "progress") {
-        onProgress?.({
-          done: event.done ?? 0,
-          total: event.total ?? 0,
-          email: event.email ?? "",
-        });
-      }
-      else if (event.type === "error") throw new Error(event.error || "Could not send email.");
-      else if (event.type === "done") result = { sentIds: event.sentIds ?? [], failed: event.failed ?? [] };
-    }
-  }
-  if (!result) throw new Error("Could not send email.");
-  return result;
+function useBackgroundSend(setNotice: (message: string | null) => void) {
+  const finishedAt = useRef(0);
+  useEffect(() => {
+    return subscribeBackgroundSend(() => {
+      const current = getBackgroundSendSnapshot();
+      if (!current || current.phase !== "done" || current.finishedAt === finishedAt.current) return;
+      finishedAt.current = current.finishedAt;
+      setNotice(current.notice);
+    });
+  }, [setNotice]);
 }
 
-async function postMessages(
+function queueSend<T extends MailedPerson>(
   details: SenderDetails,
-  messages: { id: string; to: string; subject: string; text: string }[],
-  onProgress?: SendProgress,
-) {
-  const response = await fetch("/api/send", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      delivery: details.delivery,
-      from: details.delivery === "gmail" ? details.gmailAddress : details.smtpUser,
-      gmailAddress: details.gmailAddress,
-      gmailAppPassword: details.gmailAppPassword,
-      smtpHost: details.smtpHost,
-      smtpPort: Number(details.smtpPort) || 587,
-      smtpUser: details.smtpUser,
-      smtpPassword: details.smtpPassword,
-      smtpSecure: details.smtpSecure,
-      messages,
-    }),
-  });
-  return readSendResponse(response, onProgress);
-}
-
-async function commitPeople<T extends MailedPerson>(
+  list: SendListKey,
   before: T[],
   stamped: T[],
-  details: SenderDetails,
-  onProgress?: SendProgress,
-  onCheckpoint?: (people: T[]) => void,
-): Promise<{ people: T[]; notice: string }> {
+  senderPatch: Partial<SendingState> = savedSender(details),
+) {
   const already = new Set(before.filter((person) => person.sentAt).map((person) => person.id));
   const attempted = stamped.filter(
     (person) => person.sentAt && !already.has(person.id) && person.sentSubject && person.sentBody,
   );
-  const countLabel = (count: number) => `${count} address${count === 1 ? "" : "es"}`;
-  const via = details.delivery === "gmail" ? "Gmail" : "SMTP";
-  const attemptedIds = new Set(attempted.map((person) => person.id));
-  const sentIds = new Set<string>();
-  const failed: { id: string; error: string }[] = [];
-  const peopleNow = () =>
-    stamped.map((person) =>
-      attemptedIds.has(person.id) && !sentIds.has(person.id)
-        ? { ...person, ...BLANK_MAIL, declined: person.declined ?? false, declineNote: person.declineNote ?? "" }
-        : person,
-    );
-  const finish = () => {
-    const people = peopleNow();
-    if (failed.length === 0) return { people, notice: `Sent ${countLabel(sentIds.size)} through ${via}.` };
-    return {
-      people,
-      notice: `Sent ${sentIds.size} through ${via}. ${failed.length} failed: ${failed[0]?.error ?? "The server refused the message."}`,
+  startBackgroundSend({
+    list,
+    delivery: {
+      delivery: details.delivery,
+      gmailAddress: details.gmailAddress,
+      gmailAppPassword: details.gmailAppPassword,
+      smtpHost: details.smtpHost,
+      smtpPort: details.smtpPort,
+      smtpUser: details.smtpUser,
+      smtpPassword: details.smtpPassword,
+      smtpSecure: details.smtpSecure,
+    },
+    account: details.delivery === "gmail" ? details.gmailAddress : details.smtpUser,
+    recruiterName: details.recruiterName,
+    companyName: details.companyName,
+    pmName: details.pmName,
+    senderPatch,
+    messages: attempted.map((person) => ({
+      id: person.id,
+      to: person.email,
+      subject: person.sentSubject ?? "",
+      text: person.sentBody ?? "",
+      patch: {
+        sentAt: person.sentAt ?? new Date().toISOString(),
+        templateId: person.templateId,
+        sentSubject: person.sentSubject,
+        sentBody: person.sentBody,
+        sentDetails: person.sentDetails,
+      },
+    })),
+  });
+}
+
+function CandidateList({ className = "", children }: { className?: string; children: ReactNode }) {
+  const ref = useRef<HTMLUListElement>(null);
+  const [maxHeight, setMaxHeight] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    const list = ref.current;
+    if (!list) return;
+    const measure = () => {
+      const items = [...list.querySelectorAll<HTMLElement>(":scope > li[data-candidate]")];
+      if (items.length <= 10) {
+        setMaxHeight((current) => (current === null ? current : null));
+        return;
+      }
+      const first = items[0].getBoundingClientRect();
+      const last = items[9].getBoundingClientRect();
+      const height = Math.ceil(last.bottom - first.top);
+      setMaxHeight((current) => (current === height ? current : height));
     };
-  };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const item of list.querySelectorAll(":scope > li[data-candidate]")) observer.observe(item);
+    return () => observer.disconnect();
+  });
 
-  if (attempted.length === 0) return finish();
-
-  onProgress?.({ done: 0, total: attempted.length, email: "" });
-  let finished = 0;
-  for (const batch of batchesOf(attempted, SEND_BATCH_LIMIT)) {
-    await whenPersisted();
-    try {
-      const payload = await postMessages(
-        details,
-        batch.map((person) => ({
-          id: person.id,
-          to: person.email,
-          subject: person.sentSubject ?? "",
-          text: person.sentBody ?? "",
-        })),
-        (update) =>
-          onProgress?.({
-            done: finished + update.done,
-            total: attempted.length,
-            email: update.email,
-          }),
-      );
-      for (const id of payload.sentIds) sentIds.add(id);
-      failed.push(...payload.failed);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not send email.";
-      if (sentIds.size === 0 && failed.length === 0) {
-        throw error instanceof Error ? error : new Error(message);
-      }
-      const start = attempted.findIndex((person) => person.id === batch[0]?.id);
-      for (const person of attempted.slice(Math.max(start, 0))) {
-        if (!sentIds.has(person.id) && !failed.some((item) => item.id === person.id)) {
-          failed.push({ id: person.id, error: message });
-        }
-      }
-      onCheckpoint?.(peopleNow());
-      onProgress?.({ done: attempted.length, total: attempted.length, email: "" });
-      return finish();
-    }
-    finished += batch.length;
-    onProgress?.({ done: finished, total: attempted.length, email: "" });
-    onCheckpoint?.(peopleNow());
-  }
-  return finish();
+  return (
+    <ul
+      ref={ref}
+      className={`overflow-y-auto ${className}`}
+      style={maxHeight === null ? undefined : { maxHeight }}
+      tabIndex={maxHeight === null ? undefined : 0}
+    >
+      {children}
+    </ul>
+  );
 }
 
 function useStepTemplates(step: TemplateStep): EmailTemplate[] {
@@ -1023,6 +1003,7 @@ function RecruitingEmails() {
   }, [toast]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  useBackgroundSend(setNotice);
   const [askRecruiter, setAskRecruiter] = useState(false);
   const [review, setReview] = useState<ReviewTarget | null>(null);
   const [declineTarget, setDeclineTarget] = useState<DeclineTarget | null>(null);
@@ -1044,7 +1025,7 @@ function RecruitingEmails() {
       }),
   );
   const assigned = templates.find((item) => item.id === selected?.templateId);
-  const unsent = state.prospects.filter(stillToSend).length;
+  const unsent = usePendingCount(state.prospects, "prospects");
 
   function addCandidates() {
     const current = getSendingSnapshot();
@@ -1082,10 +1063,14 @@ function RecruitingEmails() {
       setNotice("Every address in this list has already been sent or declined.");
       return;
     }
+    if (pendingCount(current.prospects, "prospects") === 0) {
+      setNotice("Those addresses are already in the send.");
+      return;
+    }
     setAskRecruiter(true);
   }
 
-  async function sendAll(details: SenderDetails, report?: SendProgress) {
+  function sendAll(details: SenderDetails) {
     const current = getSendingSnapshot();
     const stamped = stampUnsent(
       current.prospects,
@@ -1100,11 +1085,7 @@ function RecruitingEmails() {
         senderEmail: details.senderEmail,
       },
     );
-    const { people, notice } = await commitPeople(current.prospects, stamped, details, report, (next) => {
-      saveSending({ ...current, ...savedSender(details), prospects: next });
-    });
-    saveSending({ ...current, ...savedSender(details), prospects: people });
-    setNotice(notice);
+    queueSend(details, "prospects", current.prospects, stamped);
   }
 
   function sendToNextStep(id: string) {
@@ -1213,7 +1194,7 @@ function RecruitingEmails() {
           action={action}
           onAction={setAction}
         />
-        <ul className="space-y-2">
+        <CandidateList className="space-y-2">
           {state.prospects.length === 0 && (
             <li className="rounded-md border border-dashed border-ax-line px-3 py-8 text-center text-sm text-ax-muted">
               No candidate emails yet.
@@ -1238,15 +1219,17 @@ function RecruitingEmails() {
             return (
               <li
                 key={person.id}
-                className={`rounded-md border px-3 py-3 ${
+                data-candidate=""
+                className={`cursor-pointer rounded-md border px-3 py-3 ${
                   active ? "border-ax-blue bg-white" : "border-ax-line bg-[#f7fafc]"
                 }`}
+                onClick={() => setSelectedId(person.id)}
                 onDoubleClick={openReview}
               >
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                   <button
                     type="button"
-                    className="min-w-0 text-left"
+                    className="min-w-0 flex-1 cursor-pointer text-left"
                     onClick={() => setSelectedId(person.id)}
                   >
                     <span className="block truncate text-sm font-semibold text-ax-navy">
@@ -1276,7 +1259,11 @@ function RecruitingEmails() {
                       <DeclinedMark declined={person.declined} />
                     </span>
                   </button>
-                  <div className="flex flex-wrap gap-2" onDoubleClick={(event) => event.stopPropagation()}>
+                  <div
+                      className="flex flex-wrap gap-2"
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                    >
                     <Button variant="secondary" className="text-xs" onClick={openReview}>
                       Review
                     </Button>
@@ -1306,11 +1293,11 @@ function RecruitingEmails() {
               </li>
             );
           })}
-        </ul>
+        </CandidateList>
         {notice && <p className="text-sm text-ax-navy">{notice}</p>}
       </div>
 
-      <div className="min-w-0 rounded-md border border-ax-line bg-[#f7fafc] p-4">
+      <div className={`min-w-0 rounded-md border border-ax-line bg-[#f7fafc] p-4 ${previewPaneClassXl}`}>
         <p className="text-[11px] font-semibold tracking-[0.08em] text-ax-muted uppercase">
           {assigned ? `Sent with ${assigned.name}` : "Own template"}
         </p>
@@ -1333,10 +1320,7 @@ function RecruitingEmails() {
           key={`${state.delivery}|${state.gmailAccountId}|${state.smtpAccountId}|${state.gmailAccounts.length}|${state.smtpAccounts.length}`}
           initial={senderFromState(state)}
           onCancel={() => setAskRecruiter(false)}
-          onConfirm={async (details, report) => {
-            await sendAll(details, report);
-            setAskRecruiter(false);
-          }}
+          onConfirm={sendAll}
         />
       )}
       {review && (
@@ -1382,6 +1366,7 @@ function ApplicationLink() {
   );
   const templates = useStepTemplates(2);
   const [notice, setNotice] = useState<string | null>(null);
+  useBackgroundSend(setNotice);
   const [askRecruiter, setAskRecruiter] = useState(false);
   const [review, setReview] = useState<ReviewTarget | null>(null);
   const [declineTarget, setDeclineTarget] = useState<DeclineTarget | null>(null);
@@ -1404,7 +1389,7 @@ function ApplicationLink() {
       }),
   );
   const assigned = templates.find((item) => item.id === selected?.templateId);
-  const unsent = state.applicants.filter(stillToSend).length;
+  const unsent = usePendingCount(state.applicants, "applicants");
 
   function requestSend() {
     const current = getSendingSnapshot();
@@ -1425,41 +1410,35 @@ function ApplicationLink() {
       setNotice("Every address in this step has already been sent or declined.");
       return;
     }
+    if (pendingCount(current.applicants, "applicants") === 0) {
+      setNotice("Those addresses are already in the send.");
+      return;
+    }
     setAskRecruiter(true);
   }
 
-  async function sendAll(details: SenderDetails, report?: SendProgress) {
+  function sendAll(details: SenderDetails) {
     const current = getSendingSnapshot();
+    const applicationUrl = current.applicationUrl.trim();
     const stamped = stampUnsent(
       current.applicants,
       templatesForStep(2),
       {
         recruiter_name: details.recruiterName,
         company: details.companyName,
-        application_url: current.applicationUrl.trim(),
+        application_url: applicationUrl,
       },
       {
         recruiterName: details.recruiterName,
         companyName: details.companyName,
         senderEmail: details.senderEmail,
-        applicationUrl: current.applicationUrl.trim(),
+        applicationUrl,
       },
     );
-    const { people, notice } = await commitPeople(current.applicants, stamped, details, report, (next) => {
-      saveSending({
-        ...current,
-        ...savedSender(details),
-        applicationUrl: current.applicationUrl.trim(),
-        applicants: next,
-      });
-    });
-    saveSending({
-      ...current,
+    queueSend(details, "applicants", current.applicants, stamped, {
       ...savedSender(details),
-      applicationUrl: current.applicationUrl.trim(),
-      applicants: people,
+      applicationUrl,
     });
-    setNotice(notice);
   }
 
   function sendToNextStep(id: string) {
@@ -1557,7 +1536,7 @@ function ApplicationLink() {
               onAction={setAction}
             />
           </div>
-          <ul className="mt-2 space-y-2">
+          <CandidateList className="mt-2 space-y-2">
             {state.applicants.length === 0 && (
               <li className="rounded-md border border-dashed border-ax-line px-3 py-6 text-center text-sm text-ax-muted">
                 Move people here one at a time with Next step on Recruiting emails.
@@ -1591,15 +1570,17 @@ function ApplicationLink() {
               return (
                 <li
                   key={person.id}
-                  className={`rounded-md border px-3 py-3 ${
+                  data-candidate=""
+                  className={`cursor-pointer rounded-md border px-3 py-3 ${
                     active ? "border-ax-blue bg-white" : "border-ax-line bg-[#f7fafc]"
                   }`}
+                  onClick={() => setSelectedId(person.id)}
                   onDoubleClick={openReview}
                 >
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                     <button
                       type="button"
-                      className="min-w-0 text-left"
+                      className="min-w-0 flex-1 cursor-pointer text-left"
                       onClick={() => setSelectedId(person.id)}
                     >
                       <span className="block truncate text-sm font-semibold text-ax-navy">
@@ -1629,7 +1610,11 @@ function ApplicationLink() {
                         <DeclinedMark declined={person.declined} />
                       </span>
                     </button>
-                    <div className="flex flex-wrap gap-2" onDoubleClick={(event) => event.stopPropagation()}>
+                    <div
+                      className="flex flex-wrap gap-2"
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                    >
                       <Button variant="secondary" className="text-xs" onClick={openReview}>
                         Review
                       </Button>
@@ -1658,7 +1643,7 @@ function ApplicationLink() {
                 </li>
               );
             })}
-          </ul>
+          </CandidateList>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row">
           <Button
@@ -1694,7 +1679,7 @@ function ApplicationLink() {
         </div>
         {notice && <p className="text-sm text-ax-navy">{notice}</p>}
       </div>
-      <article className="min-w-0 rounded-md border border-ax-line bg-[#f7fafc] p-4 text-sm leading-relaxed text-ax-ink">
+      <article className={`min-w-0 rounded-md border border-ax-line bg-[#f7fafc] p-4 text-sm leading-relaxed text-ax-ink ${previewPaneClass}`}>
         <p className="text-[11px] font-semibold tracking-[0.08em] text-ax-muted uppercase">
           {assigned ? `Sent with ${assigned.name}` : "Own template"}
         </p>
@@ -1717,10 +1702,7 @@ function ApplicationLink() {
           key={`${state.delivery}|${state.gmailAccountId}|${state.smtpAccountId}|${state.gmailAccounts.length}|${state.smtpAccounts.length}`}
           initial={senderFromState(state)}
           onCancel={() => setAskRecruiter(false)}
-          onConfirm={async (details, report) => {
-            await sendAll(details, report);
-            setAskRecruiter(false);
-          }}
+          onConfirm={sendAll}
         />
       )}
       {review && (
@@ -1754,6 +1736,7 @@ function ScheduleCalls() {
   );
   const templates = useStepTemplates(3);
   const [notice, setNotice] = useState<string | null>(null);
+  useBackgroundSend(setNotice);
   const [askRecruiter, setAskRecruiter] = useState(false);
   const [review, setReview] = useState<ReviewTarget | null>(null);
   const [declineTarget, setDeclineTarget] = useState<DeclineTarget | null>(null);
@@ -1776,7 +1759,7 @@ function ScheduleCalls() {
       }),
   );
   const assigned = templates.find((item) => item.id === selected?.templateId);
-  const unsent = state.candidates.filter(stillToSend).length;
+  const unsent = usePendingCount(state.candidates, "candidates");
 
   function updateSchedule(patch: Partial<typeof state.schedule>) {
     saveSending({ ...getSendingSnapshot(), schedule: { ...getSendingSnapshot().schedule, ...patch } });
@@ -1846,7 +1829,7 @@ function ScheduleCalls() {
           action={action}
           onAction={setAction}
         />
-        <ul className="max-h-64 space-y-1 overflow-auto">
+        <CandidateList className="space-y-2">
           {state.candidates.length === 0 && (
             <li className="rounded-md border border-dashed border-ax-line px-3 py-6 text-center text-sm text-ax-muted">
               No candidates from the application step yet.
@@ -1858,6 +1841,7 @@ function ScheduleCalls() {
             </li>
           )}
           {visibleCandidates.map((candidate) => {
+            const sent = Boolean(candidate.sentAt);
             const active = candidate.id === (selected?.id ?? state.schedule.candidateId);
             const advanced = hiredEmails.has(candidate.email.toLowerCase());
             const openReview = () =>
@@ -1877,74 +1861,80 @@ function ScheduleCalls() {
                 ),
               });
             return (
-              <li key={candidate.id} className="flex flex-wrap items-center gap-2" onDoubleClick={openReview}>
-                <button
-                  type="button"
-                  className={`flex min-h-11 min-w-0 flex-1 items-center justify-between gap-3 rounded-md px-3 text-left text-sm ${
-                    active ? "bg-white ring-1 ring-ax-blue" : "hover:bg-[#f7fafc]"
-                  }`}
-                  onClick={() => updateSchedule({ candidateId: candidate.id })}
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate font-semibold text-ax-navy">{candidate.email}</span>
+              <li
+                key={candidate.id}
+                data-candidate=""
+                className={`cursor-pointer rounded-md border px-3 py-3 ${
+                  active ? "border-ax-blue bg-white" : "border-ax-line bg-[#f7fafc]"
+                }`}
+                onClick={() => updateSchedule({ candidateId: candidate.id })}
+                onDoubleClick={openReview}
+              >
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                    onClick={() => updateSchedule({ candidateId: candidate.id })}
+                  >
+                    <span className="block truncate text-sm font-semibold text-ax-navy">{candidate.email}</span>
                     {candidate.templateId && (
-                      <span className="block truncate text-xs text-ax-muted">
-                        {templates.find((item) => item.id === candidate.templateId)?.name ??
-                          "Assigned template"}
+                      <span className="mt-1 block truncate text-xs text-ax-muted">
+                        {templates.find((item) => item.id === candidate.templateId)?.name ?? "Assigned template"}
                       </span>
                     )}
-                  </span>
-                  <span className="flex shrink-0 flex-wrap justify-end gap-1.5">
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                        candidate.sentAt
-                          ? "bg-[#e7f6ee] text-ax-green"
-                          : "bg-white text-ax-muted ring-1 ring-ax-line"
-                      }`}
-                    >
-                      {candidate.sentAt ? "Sent" : "Not sent"}
+                    <span className="mt-2 flex flex-wrap gap-1.5">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          sent ? "bg-[#e7f6ee] text-ax-green" : "bg-white text-ax-muted ring-1 ring-ax-line"
+                        }`}
+                      >
+                        {sent ? "Sent" : "Not sent"}
+                      </span>
+                      {advanced && (
+                        <span className="rounded-full bg-[#e6f3fb] px-2 py-0.5 text-[11px] font-semibold text-ax-blue">
+                          Next step
+                        </span>
+                      )}
+                      <DeclinedMark declined={candidate.declined} />
                     </span>
-                    <DeclinedMark declined={candidate.declined} />
-                  </span>
-                </button>
-                <Button
-                  variant="secondary"
-                  className="shrink-0 text-xs"
-                  onClick={openReview}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                >
-                  Review
-                </Button>
-                <Button
-                  variant="secondary"
-                  className={`shrink-0 ${nextStepClass}`}
-                  disabled={!candidate.sentAt || advanced || candidate.declined}
-                  onClick={() => sendToNextStep(candidate.id)}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                >
-                  Next step
-                </Button>
-                <span onDoubleClick={(event) => event.stopPropagation()}>
-                  <DeclineButton
-                    declined={candidate.declined}
-                    note={candidate.declineNote}
-                    onClick={() =>
-                      setDeclineTarget({
-                        id: candidate.id,
-                        email: candidate.email,
-                        note: candidate.declineNote,
-                        declined: candidate.declined,
-                      })
-                    }
-                  />
-                </span>
+                  </button>
+                  <div
+                      className="flex flex-wrap gap-2"
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                    >
+                    <Button variant="secondary" className="text-xs" onClick={openReview}>
+                      Review
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      className={nextStepClass}
+                      disabled={!sent || advanced || candidate.declined}
+                      onClick={() => sendToNextStep(candidate.id)}
+                    >
+                      Next step
+                    </Button>
+                    <DeclineButton
+                      declined={candidate.declined}
+                      note={candidate.declineNote}
+                      onClick={() =>
+                        setDeclineTarget({
+                          id: candidate.id,
+                          email: candidate.email,
+                          note: candidate.declineNote,
+                          declined: candidate.declined,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
               </li>
             );
           })}
-        </ul>
+        </CandidateList>
       </div>
 
-      <div className="space-y-4 rounded-md border border-ax-line bg-[#f7fafc] p-4">
+      <div className={`space-y-4 rounded-md border border-ax-line bg-[#f7fafc] p-4 ${previewPaneClass}`}>
         <Field label="Technical call link" htmlFor="call-link" hint="Filled into {{call_link}}.">
           <TextInput
             id="call-link"
@@ -2006,6 +1996,10 @@ function ScheduleCalls() {
               setNotice("Every address in this step has already been sent or declined.");
               return;
             }
+            if (pendingCount(current.candidates, "candidates") === 0) {
+              setNotice("Those addresses are already in the send.");
+              return;
+            }
             setAskRecruiter(true);
           }}
         >
@@ -2019,29 +2013,25 @@ function ScheduleCalls() {
           key={`${state.delivery}|${state.gmailAccountId}|${state.smtpAccountId}|${state.gmailAccounts.length}|${state.smtpAccounts.length}`}
           initial={senderFromState(state)}
           onCancel={() => setAskRecruiter(false)}
-          onConfirm={async (details, report) => {
+          onConfirm={(details) => {
             const current = getSendingSnapshot();
+            const callLink = current.schedule.callLink.trim();
             const stamped = stampUnsent(
               current.candidates,
               templatesForStep(3),
               {
-        recruiter_name: details.recruiterName,
-        company: details.companyName,
-        call_link: current.schedule.callLink.trim(),
+                recruiter_name: details.recruiterName,
+                company: details.companyName,
+                call_link: callLink,
               },
               {
                 recruiterName: details.recruiterName,
                 companyName: details.companyName,
                 senderEmail: details.senderEmail,
-                callLink: current.schedule.callLink.trim(),
+                callLink,
               },
             );
-            const { people, notice } = await commitPeople(current.candidates, stamped, details, report, (next) => {
-              saveSending({ ...current, ...savedSender(details), candidates: next });
-            });
-            saveSending({ ...current, ...savedSender(details), candidates: people });
-            setNotice(notice);
-            setAskRecruiter(false);
+            queueSend(details, "candidates", current.candidates, stamped);
           }}
         />
       )}
@@ -2076,6 +2066,7 @@ function ProjectManagerCalls() {
   );
   const templates = useStepTemplates(4);
   const [notice, setNotice] = useState<string | null>(null);
+  useBackgroundSend(setNotice);
   const [askRecruiter, setAskRecruiter] = useState(false);
   const [review, setReview] = useState<ReviewTarget | null>(null);
   const [declineTarget, setDeclineTarget] = useState<DeclineTarget | null>(null);
@@ -2092,7 +2083,7 @@ function ProjectManagerCalls() {
       matchesAction(action, { declined: hire.declined }),
   );
   const assigned = templates.find((item) => item.id === selected?.templateId);
-  const unsent = state.hires.filter(stillToSend).length;
+  const unsent = usePendingCount(state.hires, "hires");
 
   function updateCall(patch: Partial<typeof state.pmCall>) {
     const current = getSendingSnapshot();
@@ -2142,7 +2133,7 @@ function ProjectManagerCalls() {
           onAction={setAction}
           includeNext={false}
         />
-        <ul className="max-h-64 space-y-1 overflow-auto">
+        <CandidateList className="space-y-2">
           {state.hires.length === 0 && (
             <li className="rounded-md border border-dashed border-ax-line px-3 py-6 text-center text-sm text-ax-muted">
               No candidates from the technical-call step yet.
@@ -2154,6 +2145,7 @@ function ProjectManagerCalls() {
             </li>
           )}
           {visibleHires.map((hire) => {
+            const sent = Boolean(hire.sentAt);
             const active = hire.id === state.pmCall.hireId;
             const openReview = () =>
               setReview({
@@ -2177,63 +2169,67 @@ function ProjectManagerCalls() {
                 ),
               });
             return (
-              <li key={hire.id} className="flex flex-wrap items-center gap-2" onDoubleClick={openReview}>
-                <button
-                  type="button"
-                  className={`flex min-h-11 min-w-0 flex-1 items-center justify-between gap-3 rounded-md px-3 text-left text-sm ${
-                    active ? "bg-white ring-1 ring-ax-blue" : "hover:bg-[#f7fafc]"
-                  }`}
-                  onClick={() => updateCall({ hireId: hire.id })}
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate font-semibold text-ax-navy">{hire.email}</span>
+              <li
+                key={hire.id}
+                data-candidate=""
+                className={`cursor-pointer rounded-md border px-3 py-3 ${
+                  active ? "border-ax-blue bg-white" : "border-ax-line bg-[#f7fafc]"
+                }`}
+                onClick={() => updateCall({ hireId: hire.id })}
+                onDoubleClick={openReview}
+              >
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                    onClick={() => updateCall({ hireId: hire.id })}
+                  >
+                    <span className="block truncate text-sm font-semibold text-ax-navy">{hire.email}</span>
                     {hire.templateId && (
-                      <span className="block truncate text-xs text-ax-muted">
-                        {templates.find((item) => item.id === hire.templateId)?.name ??
-                          "Assigned template"}
+                      <span className="mt-1 block truncate text-xs text-ax-muted">
+                        {templates.find((item) => item.id === hire.templateId)?.name ?? "Assigned template"}
                       </span>
                     )}
-                  </span>
-                  <span className="flex shrink-0 flex-wrap justify-end gap-1.5">
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                        hire.sentAt ? "bg-[#e7f6ee] text-ax-green" : "bg-white text-ax-muted ring-1 ring-ax-line"
-                      }`}
-                    >
-                      {hire.sentAt ? "Sent" : "Not sent"}
+                    <span className="mt-2 flex flex-wrap gap-1.5">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          sent ? "bg-[#e7f6ee] text-ax-green" : "bg-white text-ax-muted ring-1 ring-ax-line"
+                        }`}
+                      >
+                        {sent ? "Sent" : "Not sent"}
+                      </span>
+                      <DeclinedMark declined={hire.declined} />
                     </span>
-                    <DeclinedMark declined={hire.declined} />
-                  </span>
-                </button>
-                <Button
-                  variant="secondary"
-                  className="shrink-0 text-xs"
-                  onClick={openReview}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                >
-                  Review
-                </Button>
-                <span onDoubleClick={(event) => event.stopPropagation()}>
-                  <DeclineButton
-                    declined={hire.declined}
-                    note={hire.declineNote}
-                    onClick={() =>
-                      setDeclineTarget({
-                        id: hire.id,
-                        email: hire.email,
-                        note: hire.declineNote,
-                        declined: hire.declined,
-                      })
-                    }
-                  />
-                </span>
+                  </button>
+                  <div
+                      className="flex flex-wrap gap-2"
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                    >
+                    <Button variant="secondary" className="text-xs" onClick={openReview}>
+                      Review
+                    </Button>
+                    <DeclineButton
+                      declined={hire.declined}
+                      note={hire.declineNote}
+                      onClick={() =>
+                        setDeclineTarget({
+                          id: hire.id,
+                          email: hire.email,
+                          note: hire.declineNote,
+                          declined: hire.declined,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
               </li>
             );
           })}
-        </ul>
+        </CandidateList>
       </div>
 
-      <div className="space-y-4 rounded-md border border-ax-line bg-[#f7fafc] p-4">
+      <div className={`space-y-4 rounded-md border border-ax-line bg-[#f7fafc] p-4 ${previewPaneClass}`}>
         <Field label="Project manager call link" htmlFor="pm-link" hint="Filled into {{call_link}}.">
           <TextInput
             id="pm-link"
@@ -2316,6 +2312,10 @@ function ProjectManagerCalls() {
               setNotice("Every address in this step has already been sent or declined.");
               return;
             }
+            if (pendingCount(current.hires, "hires") === 0) {
+              setNotice("Those addresses are already in the send.");
+              return;
+            }
             setAskRecruiter(true);
           }}
         >
@@ -2329,12 +2329,14 @@ function ProjectManagerCalls() {
           key={`${state.delivery}|${state.gmailAccountId}|${state.smtpAccountId}|${state.gmailAccounts.length}|${state.smtpAccounts.length}`}
           initial={senderFromState(state)}
           onCancel={() => setAskRecruiter(false)}
-          onConfirm={async (details, report) => {
+          onConfirm={(details) => {
             const current = getSendingSnapshot();
             const pmName = details.pmName.trim() || current.pmCall.pmName.trim();
             if (!pmName) {
               throw new Error("Add a project manager name on the Courier account, or enter one on this step.");
             }
+            const callLink = current.pmCall.callLink.trim();
+            const pmEmail = current.pmCall.pmEmail.trim();
             const stamped = stampUnsent(
               current.hires,
               templatesForStep(4),
@@ -2342,24 +2344,19 @@ function ProjectManagerCalls() {
                 recruiter_name: details.recruiterName,
                 company: details.companyName,
                 pm_name: pmName,
-                pm_email: current.pmCall.pmEmail.trim(),
-                call_link: current.pmCall.callLink.trim(),
+                pm_email: pmEmail,
+                call_link: callLink,
               },
               {
                 recruiterName: details.recruiterName,
                 companyName: details.companyName,
                 senderEmail: details.senderEmail,
-                callLink: current.pmCall.callLink.trim(),
+                callLink,
                 pmName,
-                pmEmail: current.pmCall.pmEmail.trim(),
+                pmEmail,
               },
             );
-            const { people, notice } = await commitPeople(current.hires, stamped, details, report, (next) => {
-              saveSending({ ...current, ...savedSender(details), hires: next });
-            });
-            saveSending({ ...current, ...savedSender(details), hires: people });
-            setNotice(notice);
-            setAskRecruiter(false);
+            queueSend({ ...details, pmName }, "hires", current.hires, stamped);
           }}
         />
       )}
@@ -2457,64 +2454,6 @@ function accountNames(account: { recruiterName?: string; companyName?: string; p
   };
 }
 
-function SendProgressBar({
-  delivery,
-  account,
-  recruiterName,
-  companyName,
-  pmName,
-  done,
-  total,
-  email,
-}: {
-  delivery: SenderDetails["delivery"];
-  account: string;
-  recruiterName: string;
-  companyName: string;
-  pmName: string;
-  done: number;
-  total: number;
-  email: string;
-}) {
-  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-  const batches = Math.max(1, Math.ceil(Math.max(total, 1) / SEND_BATCH_LIMIT));
-  const batch =
-    total > 0 ? Math.min(batches, Math.floor((Math.max(done, 1) - 1) / SEND_BATCH_LIMIT) + 1) : 1;
-  const details = [recruiterName, companyName, pmName].filter(Boolean).join(" · ");
-  return createPortal(
-    <div
-      role="status"
-      aria-live="polite"
-      aria-valuemin={0}
-      aria-valuemax={total > 0 ? total : undefined}
-      aria-valuenow={total > 0 ? done : undefined}
-      className="fixed inset-x-0 top-0 z-[80] border-b border-[#12304d] bg-ax-navy text-white shadow-[0_12px_30px_rgba(8,22,43,0.28)]"
-    >
-      <div className="mx-auto flex max-w-5xl flex-col gap-2 px-4 py-3 sm:px-6">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-[11px] font-semibold tracking-[0.08em] text-[#7eb6dc] uppercase">Sending</p>
-            <p className="truncate text-sm font-semibold">
-              {delivery === "gmail" ? "Gmail" : "SMTP"}
-              {account ? ` · ${account}` : ""}
-            </p>
-          </div>
-          <p className="shrink-0 text-sm font-semibold tabular-nums">{total > 0 ? `${done}/${total}` : "Starting"}</p>
-        </div>
-        <p className="truncate text-xs text-[#c5d4e2]">
-          {details || "Sender details"}
-          {email ? ` · ${email}` : ""}
-          {total > SEND_BATCH_LIMIT ? ` · Batch ${batch} of ${batches}` : ""}
-        </p>
-        <div className="h-1.5 overflow-hidden rounded-full bg-white/15" aria-hidden="true">
-          <div className="h-full bg-[#7eb6dc] transition-[width] duration-200" style={{ width: `${percent}%` }} />
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
 function RecruiterNameDialog({
   initial,
   onCancel,
@@ -2522,7 +2461,7 @@ function RecruiterNameDialog({
 }: {
   initial: SenderDetails;
   onCancel: () => void;
-  onConfirm: (details: SenderDetails, report: SendProgress) => Promise<void>;
+  onConfirm: (details: SenderDetails) => void;
 }) {
   const verifiedGmail = initial.gmailAccounts.filter((account) => account.verified);
   const verifiedSmtp = initial.smtpAccounts.filter((account) => account.verified);
@@ -2540,8 +2479,6 @@ function RecruiterNameDialog({
   const [gmailAccountId, setGmailAccountId] = useState(initialGmailId);
   const [smtpAccountId, setSmtpAccountId] = useState(initialSmtpId);
   const [error, setError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const [progress, setProgress] = useState<SendProgressUpdate | null>(null);
 
   function fillFrom(account: { recruiterName?: string; companyName?: string } | undefined) {
     const names = accountNames(account);
@@ -2551,10 +2488,10 @@ function RecruiterNameDialog({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-end justify-center bg-[#08162b]/50 p-3 sm:items-center sm:p-6 ${sending ? "pt-28" : ""}`}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[#08162b]/50 p-3 sm:items-center sm:p-6"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !sending) onCancel();
+        if (event.target === event.currentTarget) onCancel();
       }}
     >
       <form
@@ -2562,7 +2499,7 @@ function RecruiterNameDialog({
         aria-modal="true"
         aria-labelledby="recruiter-name-title"
         className="ax-pop max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-5 shadow-[0_24px_60px_rgba(8,22,43,0.28)]"
-        onSubmit={async (event) => {
+        onSubmit={(event) => {
           event.preventDefault();
           const recruiterName = name.trim();
           const companyName = company.trim();
@@ -2603,14 +2540,12 @@ function RecruiterNameDialog({
             smtpSecure: Boolean(smtp?.secure),
             pmName: accountNames(selected).pmName,
           };
-          setSending(true);
-          setProgress({ done: 0, total: 0, email: "" });
           setError(null);
           try {
-            await onConfirm(details, setProgress);
+            onConfirm(details);
+            onCancel();
           } catch (caught) {
             setError(caught instanceof Error ? caught.message : "Could not send email.");
-            setSending(false);
           }
         }}
       >
@@ -2618,8 +2553,7 @@ function RecruiterNameDialog({
           Sender details
         </h3>
         <p className="mt-1 text-sm text-ax-muted">
-          These are written into each email that has not been sent yet. Addresses go out 100 at a time through a
-          verified Gmail or SMTP account.
+          {`These are written into each email that has not been sent yet. Each address goes out on its own through a verified account, with a random ${SEND_GAP_MIN_SECONDS}–${SEND_GAP_MAX_SECONDS} second pause. This window closes and the top bar keeps the progress. Another send joins that same queue.`}
         </p>
         <div className="mt-4 space-y-3">
           <Field label="Recruiter name" htmlFor="recruiter-name-input">
@@ -2705,38 +2639,18 @@ function RecruiterNameDialog({
           </p>
         )}
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="secondary" onClick={onCancel} disabled={sending}>
+          <Button variant="secondary" onClick={onCancel}>
             Cancel
           </Button>
           <Button
             variant="primary"
             type="submit"
-            disabled={sending || (delivery === "gmail" ? verifiedGmail.length === 0 : verifiedSmtp.length === 0)}
+            disabled={delivery === "gmail" ? verifiedGmail.length === 0 : verifiedSmtp.length === 0}
           >
-            {sending ? "Sending…" : "Send"}
+            Send
           </Button>
         </div>
       </form>
-      {sending && progress && (
-        <SendProgressBar
-          delivery={delivery}
-          account={
-            delivery === "gmail"
-              ? (verifiedGmail.find((account) => account.id === gmailAccountId)?.address ?? "")
-              : (verifiedSmtp.find((account) => account.id === smtpAccountId)?.user ?? "")
-          }
-          recruiterName={name.trim()}
-          companyName={company.trim()}
-          pmName={
-            delivery === "gmail"
-              ? accountNames(verifiedGmail.find((account) => account.id === gmailAccountId)).pmName
-              : accountNames(verifiedSmtp.find((account) => account.id === smtpAccountId)).pmName
-          }
-          done={progress.done}
-          total={progress.total}
-          email={progress.email}
-        />
-      )}
     </div>
   );
 }

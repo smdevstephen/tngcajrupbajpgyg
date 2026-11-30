@@ -1,7 +1,9 @@
 "use client";
 
 import { useId, useState } from "react";
+import { BackgroundSendBar } from "./BackgroundSendBar";
 import { DownloadDatabaseButton } from "./DownloadDatabaseButton";
+import { ClearProgressButton, RegisteredEmailSearch } from "./SendingHeaderActions";
 import { EmailSendingPanel } from "./tabs/EmailSendingPanel";
 import { SmtpPanel } from "./tabs/SmtpPanel";
 import { TemplatesPanel } from "./tabs/TemplatesPanel";
@@ -22,6 +24,7 @@ export function AppTabs() {
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-ax-canvas">
+      <BackgroundSendBar />
       <header className="bg-ax-navy text-white">
         <div className={`${frame} flex items-center gap-3 px-4 py-4 sm:px-6`}>
           <span className="ax-mark shrink-0" aria-hidden />
@@ -33,7 +36,11 @@ export function AppTabs() {
               Email Sender Bot
             </h1>
           </div>
-          <DownloadDatabaseButton />
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <RegisteredEmailSearch />
+            <ClearProgressButton />
+            <DownloadDatabaseButton />
+          </div>
         </div>
 
         <nav
