@@ -2,6 +2,8 @@ import nodemailer from "nodemailer";
 import type SMTPTransport from "nodemailer/lib/smtp-transport";
 import { normalizeAppPassword, SEND_BATCH_LIMIT } from "@/lib/send-batch";
 
+type Transporter = ReturnType<typeof nodemailer.createTransport>;
+
 export type OutboundMessage = {
   id: string;
   to: string;
@@ -65,7 +67,7 @@ function smtpOptions(input: MailboxCheck): SMTPTransport.Options {
   });
 }
 
-function closeQuietly(transporter: nodemailer.Transporter) {
+function closeQuietly(transporter: Transporter) {
   try {
     transporter.close();
   } catch {
@@ -85,7 +87,7 @@ function transientFailure(error: unknown): boolean {
   return /ECONNECTION|ETIMEDOUT|ESOCKET|ECONNRESET|EPIPE|421|450|451|452/i.test(message);
 }
 
-async function openTransport(input: MailboxCheck): Promise<nodemailer.Transporter> {
+async function openTransport(input: MailboxCheck): Promise<Transporter> {
   if (input.delivery === "gmail") {
     const user = (input.gmailAddress ?? "").trim();
     const pass = normalizeAppPassword(input.gmailAppPassword ?? "");
