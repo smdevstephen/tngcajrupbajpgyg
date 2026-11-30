@@ -160,7 +160,63 @@ async function verifyGmailOverImap(address: string, password: string): Promise<v
   }
 }
 
+// Railway's non-Pro plans block outbound SMTP, so when RESEND_API_KEY is set,
+// mail goes out over HTTPS through Resend instead of SMTP.
+function resendConfigured(): boolean {
+  return Boolean(process.env.RESEND_API_KEY?.trim());
+}
+
+async function sendViaResend(
+  messages: OutboundMessage[],
+  replyTo: string,
+  onProgress?: (done: number, total: number, email: string) => void,
+): Promise<{ sentIds: string[]; failed: { id: string; error: string }[] }> {
+  const from = process.env.MAIL_FROM?.trim();
+  if (!from) {
+    throw new Error("MAIL_FROM is not set. Set it to an address on a domain verified in Resend.");
+  }
+  const sentIds: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  onProgress?.(0, messages.length, "");
+  for (const message of messages) {
+    try {
+      const response = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY?.trim()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from,
+          to: [message.to],
+          subject: message.subject,
+          text: message.text,
+          ...(replyTo.includes("@") ? { reply_to: replyTo } : {}),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.ok) {
+        sentIds.push(message.id);
+      } else {
+        const detail = (await response.json().catch(() => null)) as { message?: string } | null;
+        failed.push({
+          id: message.id,
+          error: (detail?.message ?? `Resend returned ${response.status}.`).slice(0, 240),
+        });
+      }
+    } catch (error) {
+      failed.push({
+        id: message.id,
+        error: error instanceof Error ? error.message.slice(0, 240) : "Could not send email.",
+      });
+    }
+    onProgress?.(sentIds.length + failed.length, messages.length, message.to);
+  }
+  return { sentIds, failed };
+}
+
 export async function verifyMailbox(input: MailboxCheck): Promise<void> {
+  if (resendConfigured() && input.delivery === "smtp") return;
   if (input.delivery === "gmail") {
     await verifyGmailOverImap(input.gmailAddress ?? "", input.gmailAppPassword ?? "");
     return;
@@ -200,6 +256,12 @@ export async function deliverMessages(
   if (messages.length === 0) return { sentIds: [], failed: [] };
   if (messages.length > SEND_BATCH_LIMIT) {
     throw new Error("Send 100 addresses or fewer at a time.");
+  }
+
+  if (resendConfigured()) {
+    const replyTo =
+      input.delivery === "gmail" ? input.gmailAddress.trim() : input.from.trim() || input.smtpUser.trim();
+    return sendViaResend(messages, replyTo, onProgress);
   }
 
   let transporter = await openTransport(input);
