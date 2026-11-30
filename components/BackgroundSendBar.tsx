@@ -98,8 +98,9 @@ function sendBatches(items: BackgroundSendItem[]) {
 }
 
 function useNow(active: boolean) {
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(0);
   useEffect(() => {
+    setNow(Date.now());
     if (!active) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -108,12 +109,13 @@ function useNow(active: boolean) {
 }
 
 function WaitLabel({ until, email }: { until: number; email: string }) {
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState<number | null>(null);
   useEffect(() => {
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(timer);
   }, [until]);
-  const seconds = Math.max(0, Math.ceil((until - now) / 1000));
+  const seconds = now === null ? 0 : Math.max(0, Math.ceil((until - now) / 1000));
   return (
     <>
       {`Waiting ${seconds}s`}
