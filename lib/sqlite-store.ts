@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -14,7 +15,8 @@ import type {
 } from "@/lib/sending-storage";
 import type { EmailTemplate, TemplateStep } from "@/lib/types/email-template";
 
-const dbPath = path.join(process.cwd(), "data", "email-sender-bot.sqlite");
+const dbPath =
+  process.env.SQLITE_PATH || path.join(process.cwd(), "data", "email-sender-bot.sqlite");
 
 type SqlValue = string | number | null;
 
@@ -391,6 +393,18 @@ function readSmtpAccounts(settings: Record<string, SqlValue> | undefined): SmtpA
     ];
   }
   return [];
+}
+
+export function exportDatabase(): Buffer {
+  const db = openDatabase();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sqlite-export-"));
+  const target = path.join(dir, "export.sqlite");
+  try {
+    db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+    return fs.readFileSync(target);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export function readState(): { templates: EmailTemplate[]; sending: SendingState } {
