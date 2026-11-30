@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "imapflow": "^2.12.2",
     "next": "16.4.6",
     "nodemailer": "^10.6.1",
     "react": "19.3.0",
@@ -17,6 +18,7 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
     "@tailwindcss/turbopack": "4.3.3",
+    "@types/imapflow": "^1.0.23",
     "@types/node": "^20",
     "@types/nodemailer": "^8.0.2",
     "@types/react": "^19",
