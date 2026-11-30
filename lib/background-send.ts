@@ -543,7 +543,7 @@ async function pump() {
         continue;
       }
       if (attempted) {
-        const until = Date.now() + randomSendGapMs();
+        let until = Date.now() + randomSendGapMs();
         next.status = "waiting";
         phase = "waiting";
         waitUntil = until;
