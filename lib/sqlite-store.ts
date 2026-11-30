@@ -14,7 +14,8 @@ import type {
 } from "@/lib/sending-storage";
 import type { EmailTemplate, TemplateStep } from "@/lib/types/email-template";
 
-const dbPath = path.join(process.cwd(), "data", "email-sender-bot.sqlite");
+const dbPath =
+  process.env.SQLITE_PATH || path.join(process.cwd(), "data", "email-sender-bot.sqlite");
 
 type SqlValue = string | number | null;
 
