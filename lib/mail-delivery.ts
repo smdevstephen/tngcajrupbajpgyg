@@ -1,3 +1,4 @@
+import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 import type SMTPTransport from "nodemailer/lib/smtp-transport";
 import { normalizeAppPassword, SEND_BATCH_LIMIT } from "@/lib/send-batch";
@@ -121,7 +122,49 @@ async function openTransport(input: MailboxCheck): Promise<Transporter> {
   }
 }
 
+// Railway's non-Pro plans drop outbound SMTP (465/587) but allow IMAP (993),
+// so Gmail app passwords are verified with an IMAP login.
+async function verifyGmailOverImap(address: string, password: string): Promise<void> {
+  const pass = normalizeAppPassword(password);
+  if (!APP_PASSWORD.test(pass)) {
+    throw new Error(
+      "Gmail requires a 16-character app password. Create one in Google Account → Security → App passwords, then paste it here.",
+    );
+  }
+  const client = new ImapFlow({
+    host: "imap.gmail.com",
+    port: 993,
+    secure: true,
+    auth: { user: address.trim(), pass },
+    logger: false,
+    connectionTimeout: 20_000,
+    greetingTimeout: 20_000,
+  });
+  client.on("error", () => {});
+  try {
+    await client.connect();
+  } catch (error) {
+    const e = error as { authenticationFailed?: boolean; message?: string };
+    if (e.authenticationFailed) {
+      throw new Error(
+        "Gmail refused this app password. Create a new one in Google Account → Security → App passwords and paste all 16 characters.",
+      );
+    }
+    throw new Error(errorText(error));
+  } finally {
+    try {
+      client.close();
+    } catch {
+      // already closed
+    }
+  }
+}
+
 export async function verifyMailbox(input: MailboxCheck): Promise<void> {
+  if (input.delivery === "gmail") {
+    await verifyGmailOverImap(input.gmailAddress ?? "", input.gmailAppPassword ?? "");
+    return;
+  }
   const transporter = await openTransport(input);
   closeQuietly(transporter);
 }
