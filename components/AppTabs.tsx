@@ -1,6 +1,7 @@
 "use client";
 
 import { useId, useState } from "react";
+import { DownloadDatabaseButton } from "./DownloadDatabaseButton";
 import { EmailSendingPanel } from "./tabs/EmailSendingPanel";
 import { SmtpPanel } from "./tabs/SmtpPanel";
 import { TemplatesPanel } from "./tabs/TemplatesPanel";
@@ -32,6 +33,7 @@ export function AppTabs() {
               Email Sender Bot
             </h1>
           </div>
+          <DownloadDatabaseButton />
         </div>
 
         <nav
