@@ -518,6 +518,12 @@ function stopMatching(match: (work: Work) => boolean) {
   refresh();
 }
 
+// Statuses can change while pump() awaits (see stopMatching), so read through a
+// function to avoid TypeScript's stale narrowing of work.status.
+function statusOf(work: Work): BackgroundItemStatus {
+  return work.status;
+}
+
 async function pump() {
   if (running) return;
   running = true;
@@ -566,7 +572,7 @@ async function pump() {
         }
         if (run !== runId) break;
         waitUntil = null;
-        if (next.status === "stopped") {
+        if (statusOf(next) === "stopped") {
           if (!paused && works.some((work) => OPEN_STATUSES.has(work.status))) phase = "sending";
           refresh();
           continue;
