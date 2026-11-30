@@ -160,48 +160,72 @@ async function verifyGmailOverImap(address: string, password: string): Promise<v
   }
 }
 
-// Railway's non-Pro plans block outbound SMTP, so when RESEND_API_KEY is set,
-// mail goes out over HTTPS through Resend instead of SMTP.
-function resendConfigured(): boolean {
-  return Boolean(process.env.RESEND_API_KEY?.trim());
+// Railway's non-Pro plans block outbound SMTP, so when the Google OAuth variables
+// are set, Gmail messages go out over HTTPS through the Gmail API instead.
+function gmailApiConfigured(): boolean {
+  return Boolean(
+    process.env.GOOGLE_CLIENT_ID?.trim() &&
+      process.env.GOOGLE_CLIENT_SECRET?.trim() &&
+      process.env.GOOGLE_REFRESH_TOKEN?.trim(),
+  );
 }
 
-async function sendViaResend(
+async function gmailAccessToken(): Promise<string> {
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: process.env.GOOGLE_CLIENT_ID?.trim() ?? "",
+      client_secret: process.env.GOOGLE_CLIENT_SECRET?.trim() ?? "",
+      refresh_token: process.env.GOOGLE_REFRESH_TOKEN?.trim() ?? "",
+      grant_type: "refresh_token",
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = (await response.json().catch(() => null)) as {
+    access_token?: string;
+    error_description?: string;
+  } | null;
+  if (!response.ok || !data?.access_token) {
+    throw new Error(
+      `Google rejected the refresh token: ${data?.error_description ?? response.status}. Re-authorize the Gmail account and update GOOGLE_REFRESH_TOKEN.`,
+    );
+  }
+  return data.access_token;
+}
+
+async function sendViaGmailApi(
   messages: OutboundMessage[],
-  replyTo: string,
+  from: string,
   onProgress?: (done: number, total: number, email: string) => void,
 ): Promise<{ sentIds: string[]; failed: { id: string; error: string }[] }> {
-  const from = process.env.MAIL_FROM?.trim();
-  if (!from) {
-    throw new Error("MAIL_FROM is not set. Set it to an address on a domain verified in Resend.");
-  }
+  const accessToken = await gmailAccessToken();
+  const builder = nodemailer.createTransport({ streamTransport: true, buffer: true });
   const sentIds: string[] = [];
   const failed: { id: string; error: string }[] = [];
   onProgress?.(0, messages.length, "");
   for (const message of messages) {
     try {
-      const response = await fetch("https://api.resend.com/emails", {
+      const built = await builder.sendMail({
+        from,
+        to: message.to,
+        subject: message.subject,
+        text: message.text,
+      });
+      const raw = (built.message as Buffer).toString("base64url");
+      const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY?.trim()}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from,
-          to: [message.to],
-          subject: message.subject,
-          text: message.text,
-          ...(replyTo.includes("@") ? { reply_to: replyTo } : {}),
-        }),
+        headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ raw }),
         signal: AbortSignal.timeout(30_000),
       });
       if (response.ok) {
         sentIds.push(message.id);
       } else {
-        const detail = (await response.json().catch(() => null)) as { message?: string } | null;
+        const detail = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
         failed.push({
           id: message.id,
-          error: (detail?.message ?? `Resend returned ${response.status}.`).slice(0, 240),
+          error: (detail?.error?.message ?? `Gmail API returned ${response.status}.`).slice(0, 240),
         });
       }
     } catch (error) {
@@ -216,7 +240,6 @@ async function sendViaResend(
 }
 
 export async function verifyMailbox(input: MailboxCheck): Promise<void> {
-  if (resendConfigured() && input.delivery === "smtp") return;
   if (input.delivery === "gmail") {
     await verifyGmailOverImap(input.gmailAddress ?? "", input.gmailAppPassword ?? "");
     return;
@@ -258,10 +281,8 @@ export async function deliverMessages(
     throw new Error("Send 100 addresses or fewer at a time.");
   }
 
-  if (resendConfigured()) {
-    const replyTo =
-      input.delivery === "gmail" ? input.gmailAddress.trim() : input.from.trim() || input.smtpUser.trim();
-    return sendViaResend(messages, replyTo, onProgress);
+  if (input.delivery === "gmail" && gmailApiConfigured()) {
+    return sendViaGmailApi(messages, input.gmailAddress.trim(), onProgress);
   }
 
   let transporter = await openTransport(input);
